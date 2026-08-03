@@ -108,12 +108,12 @@ Todos os horários gravados em UTC. Toda exibição converte para `America/Sao_P
 `id`, `name`, `is_active`, `trigger_comment`, `trigger_story`, `trigger_dm`, `keywords[]`, `match_type` (`contains` | `exact` | `any`), `media_id` (opcional — post específico), `public_reply_enabled`, `public_reply_variations[]`, `welcome_dm` (pode ser nulo → modo só engajamento), `quick_reply_label`, `link_text`, `link_button_label`, `link_url`, `reminder_enabled`, `reminder_text`, `reminder_delay_minutes`, `ai_enabled`, `ai_business_context`, `ai_followup_enabled`, `ai_followup_after_hours`, `created_at`, `updated_at`
 
 ### `followups`
-Sequência de envio derivada da automação ao salvar: `id`, `automation_id`, `step_order`, `kind` (`link` | `reminder`), `text`, `button_label`, `button_url`, `delay_minutes`
+Sequência de envio materializada **no momento em que a janela de 24h abre** (passo 7 da cascata de mensagem, seção 6) — não ao salvar a automação. Isso congela o texto e o link exatamente como estavam quando a pessoa tocou no botão: editar a automação depois não muda mensagens já em curso para quem já entrou no fluxo (correção 20). Campos: `id`, `automation_id`, `contact_id`, `step_order`, `kind` (`link` | `reminder`), `text`, `button_label`, `button_url`, `delay_minutes`
 
 ### `contacts`
 `id`, `ig_user_id` (**único**), `username`, `first_contact_at`, `last_reply_at` (controla a janela de 24h), `last_message_from_me_at` (controla o follow-by-tempo), `last_automation_id`, `lead_status`, `lead_reason`, `automation_paused`, `paused_at`, `opted_out`, `opted_out_at`, `tags[]`, `created_at`, `updated_at`
 
-`last_reply_at` e `last_message_from_me_at` são datas com finalidades distintas e nunca se confundem (correção 13).
+`last_reply_at` e `last_message_from_me_at` são datas com finalidades distintas e nunca se confundem (correção 13). `last_automation_id` é atualizado toda vez que uma automação dispara para o contato — pelo passo 4 da cascata de comentário ou pelo passo 8 da cascata de mensagem — e é o que permite o passo 8 saber se uma automação diferente está tentando assumir a conversa (correção 15).
 
 ### `conversation_messages`
 `id`, `contact_id`, `role` (`user` | `assistant`), `content`, `created_at` — a memória que permite a IA continuar de onde parou semanas depois.
@@ -142,7 +142,7 @@ Sequência de envio derivada da automação ao salvar: `id`, `automation_id`, `s
 ### As seis travas que sustentam o app
 
 1. `queue`: único em **`(comment_id, kind)`** — processar comentários antigos de novo não duplica envio, e resposta pública + resposta privada do mesmo comentário coexistem (correção 1).
-2. `queue`: único parcial em `(automation_id, contact_id, media_id)` **onde** `kind = 'private_reply'` — uma DM por pessoa por post por automação, independente de quantos comentários ela escreva (correção 2).
+2. `queue`: único parcial em `(automation_id, contact_id, COALESCE(media_id, '00000000-0000-0000-0000-000000000000'))` **onde** `kind = 'private_reply'` — uma DM por pessoa por post por automação, independente de quantos comentários ela escreva (correção 2). O `COALESCE` é necessário porque automações disparadas por DM/story não têm post associado (`media_id` sempre nulo) — sem ele, o Postgres trata cada `NULL` como distinto e a trava não pega duplicatas nesse caso (correção 14).
 3. `events`: único em `external_id` — evento reentregue pela Meta é descartado na porta, tanto comentário quanto mensagem (correção 11).
 4. `lead_qualification_sessions`: único parcial em `(qualifier_id, contact_id)` **onde** `status = 'em_andamento'` — impossível abrir duas sessões.
 5. Avanço de pergunta com `WHERE current_question_id = <a que foi lida>` — evento duplicado afeta 0 linhas e o app sabe que já processou. Nunca pula pergunta, nunca conta ponto duas vezes.
@@ -165,7 +165,9 @@ A resposta privada usa `recipient` por `comment_id` e fura a janela de 24h (uma 
 
 ### Mensagem (DM comum, resposta de story, toque em botão)
 
-Antes de rotear, a borda descarta: evento repetido (`external_id`) e **echo** — mensagem enviada pela própria conta. Echo não é entrada: ele atualiza `last_message_from_me_at` e, quando originado fora do app, marca `automation_paused` no contato. Sem esse descarte, a IA responderia às falas do próprio dono e a conversa do cliente viraria um monólogo automático.
+Antes de rotear, a borda descarta duas coisas: evento repetido (`external_id`) e **echo** — mensagem enviada pela própria conta, inclusive as que o próprio app manda pela fila (toda mensagem que sai também volta como um evento de echo). Echo nunca é roteado como entrada, mas não é simplesmente ignorado: ele sempre atualiza `last_message_from_me_at`.
+
+A parte delicada é diferenciar "echo da minha própria automação" de "echo do dono digitando pelo celular" — sem essa distinção, a primeira mensagem automática que o app manda geraria um echo que o próprio app confundiria com o dono assumindo a conversa, pausando a automação em toda conversa depois do primeiro envio (correção 21). A regra: um echo só marca `automation_paused` quando é possível confirmar positivamente que ele **não** veio do próprio app (comparando o identificador do remetente/app do echo contra o nosso `IG_APP_ID`, se a Meta o disponibilizar nesse evento — verificação pendente, seção 16). Na dúvida, o app **não** pausa sozinho — o dono sempre pode pausar manualmente pelo botão "assumi esta conversa" (seção 12).
 
 Cascata, parando no primeiro que casar:
 
@@ -186,7 +188,7 @@ Cascata, parando no primeiro que casar:
 
 Os prefixos distintos (`QF:` e `AUT:<id>`) impedem que um fluxo roube o clique do outro, e o `<id>` no payload da automação garante que o link enviado seja o da automação correta quando a pessoa tem dois botões na conversa (correção 4).
 
-A ordem dos passos 8 e 9 é o que impede a IA de sequestrar quem deveria receber uma oferta nova (correção 6 da seção 20).
+A ordem dos passos 8 e 9 é o que impede a IA de sequestrar quem deveria receber uma oferta nova — sem isso, o contato que já conversou pela IA ficaria preso nela e nunca receberia uma promoção anunciada com palavra-chave diferente (correção 23, seção 20).
 
 ---
 
@@ -202,7 +204,11 @@ Não é preferência estética: sem a pessoa responder, a janela não abre e a M
 ## 8. Motor de envio
 
 ### Janela de 24h
-Na hora de enviar, o motor confere se ainda estamos dentro de 24h desde `last_reply_at` (a última mensagem **da pessoa**). Expirou: a linha vira `skipped` com o motivo registrado e **o resto da fila continua andando**. Não é erro, é regra da Meta. Única exceção: resposta privada de comentário, que fura a janela.
+A checagem se aplica só a envios do tipo mensagem (`dm`, `link`, `reminder`, `ai_reply`, `qualifier_question`, `qualifier_final`, `manual`). Na hora de enviar, o motor confere se ainda estamos dentro de 24h desde `last_reply_at` (a última mensagem **da pessoa**). Expirou: a linha vira `skipped` com o motivo registrado e **o resto da fila continua andando**. Não é erro, é regra da Meta.
+
+Dois tipos ficam **fora dessa checagem por completo**, cada um com regra própria (correção 16):
+- `public_reply` — é resposta a comentário, não passa pela API de mensagens, não existe janela de 24h para ela.
+- `private_reply` — não é uma exceção à regra de 24h, é uma regra diferente: usa o prazo de **7 dias desde o comentário**, nunca a última resposta da pessoa.
 
 ### Tentativas e falhas (correção 7)
 - Erro **temporário** (5xx, 429, rede): até 3 tentativas com espera crescente; depois `failed` com o erro salvo e visível no painel.
@@ -251,7 +257,7 @@ O contexto enviado: histórico de `conversation_messages` + a mensagem recebida 
 **Fallback obrigatório:** qualquer falha (sem chave, cota estourada, API fora, JSON inválido) cai para a mensagem fixa da automação; se ela estiver em branco, uma frase genérica. A pessoa **nunca** fica sem resposta por erro de IA.
 
 **Follow-up automático:** se ativado na automação, e o dono tiver enviado a última mensagem para alguém que não respondeu depois de X horas (configurável, recomendado abaixo de 24h), a IA gera um acompanhamento curto baseado na conversa.
-- **No máximo 1 follow-up por contato**, gravado com data (correção 3 — sem isso o cron horário reenviaria a cada hora indefinidamente, o que é exatamente o comportamento que derruba a conta).
+- **No máximo 1 follow-up por episódio de silêncio**, gravado com data (correção 3 — sem isso o cron horário reenviaria a cada hora indefinidamente, o que é exatamente o comportamento que derruba a conta). O episódio reseta quando a pessoa responde de novo: o cron só considera candidato quem não tem follow-up registrado desde a última resposta dela — assim, quem volta a conversar semanas depois e some outra vez pode receber um novo acompanhamento, mas nunca dois dentro do mesmo silêncio (correção 19).
 - Só considera contatos com janela de 24h aberta (correção 10 — evita enfileirar envios que nascem pulados e sujam o painel).
 
 ---
@@ -264,11 +270,11 @@ Módulo separado das automações, com aba própria no painel.
 
 **Execução:** ao bater o gatilho, abre sessão e envia intro + 1ª pergunta com um botão de resposta rápida por opção, cada payload prefixado com `QF:`.
 
-**Resposta da pessoa:** aceita o toque no botão **ou** texto digitado — nesse caso compara o texto com o rótulo de cada opção (`contains`, sem diferenciar maiúsculas) antes de desistir. Não entendeu: reenvia a pergunta pedindo para escolher uma das opções. **Após 2 tentativas não compreendidas**, encerra com elegância e marca a sessão como `incompleta` (correção 8 — sem limite, a mesma pergunta seria reenviada indefinidamente).
+**Resposta da pessoa:** aceita o toque no botão **ou** texto digitado — nesse caso compara o texto com o rótulo de cada opção (`contains`, sem diferenciar maiúsculas) antes de desistir, com o mesmo desempate do match de palavra-chave (seção 6): rótulo idêntico ganha de rótulo que só contém o texto digitado, e entre contidos o mais longo ganha — evita ambiguidade quando duas opções têm texto parecido, tipo "Sim" e "Sim, mas depois" (correção 18). Não entendeu: reenvia a pergunta pedindo para escolher uma das opções. **Após 2 tentativas não compreendidas**, encerra com elegância e marca a sessão como `incompleta` (correção 8 — sem limite, a mesma pergunta seria reenviada indefinidamente).
 
 **Abandono:** sessão sem resposta por 48h vira `abandonada` pelo cron horário, liberando a pessoa para futuros qualificadores e para as automações comuns. Sem isso, quem desiste no meio fica preso no passo 4 da cascata para sempre — meses depois, um "oi, tudo bem?" seria respondido com a terceira pergunta do formulário. O painel mostra em qual pergunta cada pessoa desistiu — informação de venda útil: se todos travam na mesma pergunta, ela está afastando gente.
 
-**Conclusão:** soma os pontos das opções escolhidas e classifica pelos limiares configurados. **Determinístico, sem IA nessa parte**, para ser previsível e auditável pelo dono. Depois gera um resumo curto com 1 chamada à IA.
+**Conclusão:** soma os pontos das opções escolhidas e classifica pelos limiares configurados: pontuação **maior ou igual** a `threshold_hot` → quente; maior ou igual a `threshold_warm` (e abaixo de `threshold_hot`) → morno; abaixo disso → frio. Os limiares são o piso de cada faixa, nunca o teto (correção 17). **Determinístico, sem IA nessa parte**, para ser previsível e auditável pelo dono. Depois gera um resumo curto com 1 chamada à IA.
 
 **Reentrada:** quem concluiu não reentra no mesmo qualificador, a menos que `allow_requalify_after_days` esteja configurado (correção 3 — sem isso, um "obrigado, quanto fica?" após a conclusão recomeçaria o formulário em loop).
 
@@ -298,7 +304,8 @@ Módulo separado das automações, com aba própria no painel.
 | `/automacoes/nova`, `/automacoes/[id]` | 1 | Editor |
 | `/eventos` | 1 | Tudo que chegou e o que o app fez |
 | `/conectar` | 1 | Botão "Conectar Instagram" |
-| `/leads` | 2 | Contatos classificados, lead quente primeiro, etiquetas, conversa e pausa |
+| `/leads` | 2 | Contatos classificados, lead quente primeiro, com etiquetas visíveis |
+| `/leads/[id]` | 2 | Caixa de entrada do contato: histórico completo, responder à mão, pausar automação, editar etiquetas |
 | `/metricas` | 2 | Números, com aviso explícito de que são estimativas do que o app consegue medir |
 | `/qualificadores`, `/qualificadores/[id]` | 3 | Construtor de perguntas, opções e pontos |
 | `/qualificadores/leads` | 3 | Sessões com filtro por faixa e status |
@@ -313,6 +320,8 @@ Blocos que aparecem conforme as opções são ligadas: Gatilhos → Palavras-cha
 
 - DM de boas-vindas em branco: *"Sem DM, esta automação só responde o comentário publicamente — ninguém recebe mensagem no direct."*
 - Lembrete desligado: *"O link vai já na primeira mensagem. Se ligar o lembrete, a pessoa primeiro toca num botão (é isso que permite o Instagram entregar a segunda mensagem)."*
+
+Os blocos **Link** e **Lembrete** só aparecem depois que a DM de boas-vindas tem texto — sem isso, configurar um lembrete não faria sentido: não existe primeira mensagem para lembrar de nada (correção 22).
 
 **Validação de limites do Instagram (correção 6):** o painel valida em tempo real, com contador na tela, o tamanho de textos, rótulos de botões e opções, e a quantidade de opções por pergunta. Sem isso, a Meta recusa a mensagem no momento do envio e a falha aparece como silêncio. Os números exatos são confirmados na documentação oficial antes da implementação (seção 16).
 
@@ -371,6 +380,8 @@ Vitest, sem banco e sem rede, rodando em segundos. Critério de escolha: **o que
 8. Gemini: JSON válido, JSON quebrado, cota estourada, sem chave — os quatro caindo para a mensagem fixa
 9. Conversão de horário para São Paulo, incluindo virada de dia
 10. Link do WhatsApp: formato do número, texto codificado, `{respostas}` substituído
+11. Echo da própria automação nunca pausa a conversa sozinho; só pausa com confirmação de que veio de fora do app
+12. Reset do follow-up: contato que respondeu depois de receber um vira elegível para outro no próximo silêncio, mas nunca dois no mesmo silêncio
 
 **Honestidade sobre cobertura:** a trava atômica é uma instrução do banco, e testá-la de verdade exige um banco de verdade. A lógica ao redor é testada sem banco; a trava em si tem um teste de integração contra o Supabase real, executado e mostrado ao dono. Nada é declarado "testado" tendo rodado só na imaginação.
 
@@ -386,7 +397,7 @@ Três pontos dependem de detalhe da API e serão confirmados na documentação o
 |---|---|---|---|
 | 1 | O Instagram aceita mensagem com botão de link e em qual formato? (Instagram e Messenger têm formatos diferentes; o "button template" pode ser exclusivo do Messenger) | Se estiver errado, **nenhuma mensagem com link sai** e o app inteiro parece quebrado | Usar o formato de card/template que o Instagram aceita; no pior caso, enviar o link como texto puro |
 | 2 | Limites exatos de caracteres (texto, rótulo de botão, opção de resposta rápida) e quantidade máxima de opções | A Meta recusa no envio e a falha aparece como silêncio | Adotar os limites mais conservadores documentados e validá-los no painel |
-| 3 | A Meta entrega as mensagens que o dono digita pelo app do celular (echo)? | É o que permite pausar a IA automaticamente quando o dono assume a conversa | "Assumi a conversa" como botão manual no painel — funciona igual, só não é automático |
+| 3 | A Meta entrega echo para as mensagens que o dono digita pelo celular, e esse evento traz alguma forma de identificar que **não** veio da nossa própria chamada de API (campo de app/remetente)? | Sem essa distinção confiável, o app não sabe se um echo é do dono ou da própria automação — presumir errado pausa tudo depois do primeiro envio automático | Sem confirmação clara: nunca pausar automaticamente por echo. "Assumi a conversa" fica só como botão manual no painel — funciona igual, só não é automático |
 
 ---
 
@@ -437,9 +448,15 @@ A busca do @ é necessária porque o evento de comentário já traz o usuário, 
 
 ---
 
-## 20. Registro das 13 correções incorporadas
+## 20. Registro de todas as correções incorporadas
 
-Encontradas na revisão geral (comparação com o ManyChat + varredura de consistência). Cinco eram falhas silenciosas — o app pareceria funcionando sem estar.
+### Rodada 1 — revisão da Parte 2 (consistência interna)
+
+Sessão de qualificador abandonada prendendo a pessoa para sempre (seção 11), follow-up da IA virando perseguição horária (seção 10), mensagem travada em `sending` sem ninguém resgatar (seção 8), erro temporário da Meta sem retry perdendo a mensagem (seção 8), token vencendo em silêncio sem aviso (seção 13), e a **correção 23**: contato que já conversa com a IA ficava preso nela e nunca recebia uma automação nova anunciada com palavra-chave diferente — corrigido pela ordem dos passos 8 e 9 da cascata de mensagem (seção 6).
+
+### Rodada 2 — revisão geral (comparação com o ManyChat + varredura de consistência)
+
+Cinco eram falhas silenciosas — o app pareceria funcionando sem estar.
 
 | # | Quebra | Onde foi corrigida |
 |---|---|---|
@@ -457,6 +474,20 @@ Encontradas na revisão geral (comparação com o ManyChat + varredura de consis
 | 12 | Renovação de token antes de 24h registrava erro falso | Seção 8, agendamentos |
 | 13 | Confusão entre "última mensagem minha" e "última mensagem dela" | Seção 5, `contacts` |
 
-Mais as cinco encontradas na revisão anterior, já integradas: app conversando consigo mesmo via echo (seção 6), sessão abandonada prendendo a pessoa (seção 11), follow-up virando perseguição (seção 10), mensagem travada em `sending` (seção 8) e token morrendo em silêncio (seção 13).
+### Rodada 3 — auditoria linha a linha (verificação final antes da implementação)
 
-**Total: 18 falhas corrigidas antes de existir uma linha de código.**
+Três eram graves o suficiente para quebrar o app em produção mesmo com o código "certo" implementado — não dependiam de bug de código, dependiam de uma regra ambígua ou incompleta no próprio design.
+
+| # | Quebra | Gravidade | Onde foi corrigida |
+|---|---|---|---|
+| 14 | Índice único da trava 2 usava `media_id`, que é sempre nulo em automação de DM/story — Postgres não considera dois `NULL` iguais, então a proteção não funcionava para esse caso | 🔴 Grave | Seção 5, trava 2 (`COALESCE`) |
+| 15 | Nunca ficou definido quando `contacts.last_automation_id` é atualizado, e o passo 8 da cascata depende dele | 🟡 | Seção 5, `contacts` |
+| 16 | Checagem de janela de 24h incluía `public_reply` (que nunca deveria ter janela) e tratava `private_reply` como "exceção" da mesma regra, quando é uma regra de prazo totalmente diferente (7 dias) | 🔴 Grave | Seção 8, Janela de 24h |
+| 17 | Pedia para testar o limiar do qualificador "exatamente na borda" sem nunca definir se é inclusivo ou exclusivo | 🟡 | Seção 11, Conclusão |
+| 18 | Match de texto digitado contra opção do qualificador não tinha desempate para rótulos parecidos | 🟡 | Seção 11, Resposta da pessoa |
+| 19 | "Máximo 1 follow-up por contato" não dizia se resetava quando a pessoa voltava a responder — do jeito que estava, ninguém receberia um segundo acompanhamento nunca mais, mesmo meses depois | 🟡 | Seção 10, Follow-up automático |
+| 20 | Tabela `followups` seria gerada "ao salvar a automação" — editar a automação depois deixaria mensagens em curso desatualizadas | 🟡 | Seção 5, `followups` |
+| 21 | Sem um jeito de diferenciar "echo da própria automação" de "echo do dono no celular", o app se pausaria sozinho depois da primeira DM automática | 🔴 Grave | Seção 6, Mensagem + seção 16, verificação 3 |
+| 22 | Editor permitia configurar lembrete numa automação sem DM de boas-vindas — combinação sem sentido | 🟢 | Seção 13, Editor |
+
+**Total: 28 falhas de lógica encontradas e corrigidas antes de existir uma linha de código.**
