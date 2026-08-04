@@ -4233,6 +4233,51 @@ describe('extrairEventos — comentario', () => {
     }
     expect(extrairEventos(corpo, DONO)).toEqual([])
   })
+
+  it('descarta comentario sem id', () => {
+    const corpo = {
+      entry: [
+        {
+          id: DONO,
+          changes: [
+            {
+              field: 'comments',
+              value: { text: 'oi', media: { id: 'm-1' }, from: { id: 'v-1' } },
+            },
+          ],
+        },
+      ],
+    }
+    expect(extrairEventos(corpo, DONO)).toEqual([])
+  })
+
+  it('descarta comentario sem from.id', () => {
+    const corpo = {
+      entry: [
+        {
+          id: DONO,
+          changes: [
+            { field: 'comments', value: { id: 'c-1', text: 'oi', media: { id: 'm-1' } } },
+          ],
+        },
+      ],
+    }
+    expect(extrairEventos(corpo, DONO)).toEqual([])
+  })
+
+  it('descarta comentario sem media.id', () => {
+    const corpo = {
+      entry: [
+        {
+          id: DONO,
+          changes: [
+            { field: 'comments', value: { id: 'c-1', text: 'oi', from: { id: 'v-1' } } },
+          ],
+        },
+      ],
+    }
+    expect(extrairEventos(corpo, DONO)).toEqual([])
+  })
 })
 
 describe('extrairEventos — mensagem', () => {
@@ -4329,6 +4374,29 @@ describe('extrairEventos — mensagem', () => {
     expect(extrairEventos(corpo, DONO)).toEqual([])
   })
 
+  it('descarta por is_echo mesmo vindo de outro remetente que nao o dono', () => {
+    const corpo = {
+      entry: [
+        {
+          id: DONO,
+          messaging: [
+            { sender: { id: 'terceiro' }, message: { mid: 'mid-echo', text: 'oi', is_echo: true } },
+          ],
+        },
+      ],
+    }
+    expect(extrairEventos(corpo, DONO)).toEqual([])
+  })
+
+  it('descarta por remetente ser o dono mesmo sem is_echo', () => {
+    const corpo = {
+      entry: [
+        { id: DONO, messaging: [{ sender: { id: DONO }, message: { mid: 'mid-dono', text: 'oi' } }] },
+      ],
+    }
+    expect(extrairEventos(corpo, DONO)).toEqual([])
+  })
+
   it('descarta mensagem sem mid, que nao daria como deduplicar', () => {
     const corpo = {
       entry: [
@@ -4367,6 +4435,42 @@ describe('extrairEventos — robustez', () => {
 
   it('entry sem changes nem messaging nao estoura', () => {
     expect(extrairEventos({ entry: [{ id: DONO }] }, DONO)).toEqual([])
+  })
+
+  it('item nulo dentro de entry nao estoura e nao afeta os outros itens', () => {
+    const corpo = {
+      entry: [
+        null,
+        { id: DONO, messaging: [{ sender: { id: 'v-1' }, message: { mid: 'm-1', text: 'oi' } }] },
+      ],
+    }
+    expect(extrairEventos(corpo, DONO)).toHaveLength(1)
+  })
+
+  it('changes que nao e array nao estoura', () => {
+    expect(() =>
+      extrairEventos({ entry: [{ id: DONO, changes: {} }] }, DONO)
+    ).not.toThrow()
+    expect(extrairEventos({ entry: [{ id: DONO, changes: {} }] }, DONO)).toEqual([])
+  })
+
+  it('messaging que nao e array nao estoura', () => {
+    expect(() =>
+      extrairEventos({ entry: [{ id: DONO, messaging: 5 }] }, DONO)
+    ).not.toThrow()
+    expect(extrairEventos({ entry: [{ id: DONO, messaging: 5 }] }, DONO)).toEqual([])
+  })
+
+  it('item nulo dentro de messaging nao estoura', () => {
+    const corpo = { entry: [{ id: DONO, messaging: [null] }] }
+    expect(() => extrairEventos(corpo, DONO)).not.toThrow()
+    expect(extrairEventos(corpo, DONO)).toEqual([])
+  })
+
+  it('item nulo dentro de changes nao estoura', () => {
+    const corpo = { entry: [{ id: DONO, changes: [null] }] }
+    expect(() => extrairEventos(corpo, DONO)).not.toThrow()
+    expect(extrairEventos(corpo, DONO)).toEqual([])
   })
 
   it('varios eventos no mesmo corpo sao todos extraidos', () => {
@@ -4428,12 +4532,23 @@ export function extrairEventos(corpo: unknown, ownerIgId: string): EventoRecebid
   const eventos: EventoRecebido[] = []
 
   for (const bruto of raiz.entry) {
+    if (!bruto || typeof bruto !== 'object') continue
+
     const entrada = bruto as {
-      changes?: unknown[]
-      messaging?: unknown[]
+      changes?: unknown
+      messaging?: unknown
     }
 
-    for (const mudancaBruta of entrada.changes ?? []) {
+    // Array.isArray aqui, e não só `?? []`, porque um campo malformado
+    // (objeto, número, null dentro de um item que existe) não pode
+    // derrubar o `for` com "is not iterable" — um único evento ruim no
+    // lote não pode custar os outros.
+    const changes = Array.isArray(entrada.changes) ? entrada.changes : []
+    const messaging = Array.isArray(entrada.messaging) ? entrada.messaging : []
+
+    for (const mudancaBruta of changes) {
+      if (!mudancaBruta || typeof mudancaBruta !== 'object') continue
+
       const mudanca = mudancaBruta as {
         field?: string
         value?: {
@@ -4462,7 +4577,9 @@ export function extrairEventos(corpo: unknown, ownerIgId: string): EventoRecebid
       })
     }
 
-    for (const mensagemBruta of entrada.messaging ?? []) {
+    for (const mensagemBruta of messaging) {
+      if (!mensagemBruta || typeof mensagemBruta !== 'object') continue
+
       const m = mensagemBruta as {
         sender?: { id?: string }
         message?: {
@@ -4503,7 +4620,7 @@ export function extrairEventos(corpo: unknown, ownerIgId: string): EventoRecebid
 - [ ] **Step 4: Rodar o teste e confirmar que passa**
 
 Run: `npm test tests/webhook-parse.test.ts`
-Expected: PASS — 12 testes
+Expected: PASS — 22 testes
 
 - [ ] **Step 5: Implementar o endpoint do webhook**
 
@@ -4579,10 +4696,18 @@ async function processar(corpoCru: string): Promise<void> {
   const eventos = extrairEventos(JSON.parse(corpoCru), config.ig_user_id)
   if (eventos.length === 0) return
 
-  const { data } = await supabaseAdmin()
+  const { data, error: erroAutomacoes } = await supabaseAdmin()
     .from('automations')
     .select('*')
     .eq('is_active', true)
+
+  // Sem isso, um soluço de conexão faz automacoes virar [], todo evento do
+  // lote é roteado para "ignore", a linha em events já foi inserida com
+  // sucesso mais abaixo, e o endpoint devolve 200 — a Meta nunca reentrega
+  // um evento que na prática nunca foi analisado de verdade.
+  if (erroAutomacoes) {
+    throw new Error(`Falha ao buscar automações ativas: ${erroAutomacoes.message}`)
+  }
 
   const automacoes = (data ?? []).map(paraAutomacaoRoteador)
   let algoEnfileirado = false
@@ -4597,10 +4722,25 @@ async function processar(corpoCru: string): Promise<void> {
       raw: evento as unknown as Record<string, unknown>,
     })
 
-    if (erroEvento) continue // duplicado
+    if (erroEvento) {
+      // 23505 = já existe: evento duplicado, ignora silenciosamente.
+      // Qualquer outro código é falha real — não pode ser confundido com
+      // duplicata, senão um erro de conexão apaga o evento em silêncio.
+      if (erroEvento.code === '23505') continue
+      console.error('[webhook] falha ao gravar evento:', erroEvento.message)
+      continue
+    }
 
-    const enfileirou = await tratarEvento(evento, automacoes, config)
-    algoEnfileirado = algoEnfileirado || enfileirou
+    // Um evento com defeito não pode derrubar os outros do mesmo lote: a
+    // Meta manda vários por payload, e cada um já foi gravado em events
+    // acima — se um throw escapasse daqui, os eventos seguintes nunca
+    // seriam processados nem os já enfileirados disparariam a drenagem.
+    try {
+      const enfileirou = await tratarEvento(evento, automacoes, config)
+      algoEnfileirado = algoEnfileirado || enfileirou
+    } catch (erro) {
+      console.error('[webhook] falha ao tratar evento:', (erro as Error).message)
+    }
   }
 
   // Dispara a drenagem já, para o envio parecer instantâneo. A trava
@@ -4620,7 +4760,25 @@ async function tratarEvento(
   automacoes: AutomationForRouting[],
   config: { ig_user_id: string | null; access_token: string | null }
 ): Promise<boolean> {
-  const contatoExistente = await buscarContato(evento.fromIgId)
+  let contatoExistente = await buscarContato(evento.fromIgId)
+
+  // Mensagem da pessoa abre a janela de 24h, mesmo quando o texto não casa
+  // nenhuma automação — a Meta considera a janela aberta por QUALQUER
+  // mensagem recebida, não só pelas que disparam alguma automação.
+  // Comentário não abre: a Meta trata comentário e conversa como coisas
+  // separadas.
+  //
+  // Precisa existir uma linha de contato para a atualização ter efeito —
+  // por isso garantimos o contato aqui (mesmo que nada acabe casando) em
+  // vez de só criá-lo lá embaixo no caminho de enfileiramento. Sem isso, a
+  // primeira mensagem de alguém que já bate uma automação registraria
+  // last_reply_at ANTES de o contato existir (UPDATE em zero linhas, sem
+  // efeito), e o próprio envio que essa mensagem dispara veria a janela
+  // fechada.
+  if (evento.tipo === 'message') {
+    contatoExistente ??= await garantirContato(evento.fromIgId, null)
+    await registrarRespostaDaPessoa(evento.fromIgId)
+  }
 
   const resultado =
     evento.tipo === 'comment'
@@ -4653,16 +4811,12 @@ async function tratarEvento(
 
   if (resultado.action === 'ignore') return false
 
-  const contato = await garantirContato(
-    evento.fromIgId,
-    evento.tipo === 'comment' ? evento.fromUsername : null
-  )
-
-  // Mensagem da pessoa abre a janela de 24h. Comentário não abre — a Meta
-  // trata comentário e conversa como coisas separadas.
-  if (evento.tipo === 'message') {
-    await registrarRespostaDaPessoa(evento.fromIgId)
-  }
+  const contato =
+    contatoExistente ??
+    (await garantirContato(
+      evento.fromIgId,
+      evento.tipo === 'comment' ? evento.fromUsername : null
+    ))
 
   if (!contato.username && config.access_token) {
     await completarUsernameFaltante(contato.id, evento.fromIgId, config.access_token)
