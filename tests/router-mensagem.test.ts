@@ -171,6 +171,19 @@ describe('routeMessage — passo 8: palavra-chave em DM e story', () => {
   })
 })
 
+describe('routeMessage — automação incompleta', () => {
+  it('toque no botão de automação sem link não enfileira nada', () => {
+    const r = routeMessage(
+      entrada({
+        text: null,
+        quickReplyPayload: 'AUT:auto-1',
+        automations: [automacao({ reminderEnabled: true, reminderText: 'Volta aqui!', linkUrl: null })],
+      })
+    )
+    expect(r.action).toBe('ignore')
+  })
+})
+
 describe('routeMessage — automação nova ganha da conversa antiga', () => {
   it('palavra-chave de automação diferente da última dispara a nova', () => {
     const promo = automacao({ id: 'promo', keywords: ['promo'] })

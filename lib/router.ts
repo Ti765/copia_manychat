@@ -202,11 +202,7 @@ export function routeMessage(input: MessageInput): RouteResult {
       return { action: 'ignore', reason: 'automacao do botao nao existe mais' }
     }
 
-    return {
-      action: 'enqueue',
-      automationId: automacao.id,
-      drafts: followupDrafts(automacao, input.fromIgId),
-    }
+    return paraResultado(automacao.id, followupDrafts(automacao, input.fromIgId))
   }
 
   // Qualquer outro payload de botão não é nosso (ex: 'QF:' do qualificador).
@@ -242,16 +238,28 @@ export function routeMessage(input: MessageInput): RouteResult {
     return { action: 'ignore', reason: 'automacao sem DM de boas-vindas' }
   }
 
-  return {
-    action: 'enqueue',
-    automationId: automacao.id,
-    drafts: primeiroContato(automacao, {
+  return paraResultado(
+    automacao.id,
+    primeiroContato(automacao, {
       contactIgId: input.fromIgId,
       commentId: null,
       mediaId: null,
       commentCreatedAt: null,
-    }),
+    })
+  )
+}
+
+/**
+ * Um "enqueue" sem nenhum draft não pode chegar ao chamador: ele marcaria
+ * a automação como usada (last_automation_id) sem nada ter sido enviado —
+ * a pessoa fica presa numa automação "ativa" que nunca mandou mensagem.
+ * Acontece quando a automação está incompleta (sem link, seção anterior).
+ */
+function paraResultado(automationId: string, drafts: QueueDraft[]): RouteResult {
+  if (drafts.length === 0) {
+    return { action: 'ignore', reason: 'automacao incompleta, nada a enviar' }
   }
+  return { action: 'enqueue', automationId, drafts }
 }
 
 /**
