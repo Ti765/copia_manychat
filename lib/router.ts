@@ -162,3 +162,146 @@ export function primeiroContato(
     },
   ]
 }
+
+/**
+ * Prefixo do payload dos botões de automação.
+ *
+ * O qualificador da Fase 3 usa 'QF:'. Prefixos distintos são o que impede
+ * um fluxo de roubar o clique do outro quando a pessoa tem botões dos dois
+ * na mesma conversa. O id vai embutido para que, com dois botões de
+ * automações diferentes na tela, o link enviado seja o da automação certa.
+ */
+export const PREFIXO_AUTOMACAO = 'AUT:'
+
+export interface MessageInput {
+  text: string | null
+  quickReplyPayload: string | null
+  isStoryReply: boolean
+  fromIgId: string
+  automations: AutomationForRouting[]
+  contact: ContactState | null
+}
+
+export function routeMessage(input: MessageInput): RouteResult {
+  // Passo 1: o dono assumiu esta conversa. Nada automático responde.
+  if (input.contact?.automationPaused) {
+    return { action: 'ignore', reason: 'conversa pausada pelo dono' }
+  }
+
+  // Passo 3: a pessoa pediu para parar.
+  if (input.contact?.optedOut) {
+    return { action: 'ignore', reason: 'contato com opt-out ativo' }
+  }
+
+  // Passo 7: toque no botão de uma automação.
+  if (input.quickReplyPayload?.startsWith(PREFIXO_AUTOMACAO)) {
+    const id = input.quickReplyPayload.slice(PREFIXO_AUTOMACAO.length)
+    const automacao = input.automations.find((a) => a.id === id)
+
+    if (!automacao) {
+      return { action: 'ignore', reason: 'automacao do botao nao existe mais' }
+    }
+
+    return {
+      action: 'enqueue',
+      automationId: automacao.id,
+      drafts: followupDrafts(automacao, input.fromIgId),
+    }
+  }
+
+  // Qualquer outro payload de botão não é nosso (ex: 'QF:' do qualificador).
+  if (input.quickReplyPayload) {
+    return { action: 'ignore', reason: 'payload de outro fluxo' }
+  }
+
+  if (!input.text?.trim()) {
+    return { action: 'ignore', reason: 'mensagem sem texto' }
+  }
+
+  // Passo 8: palavra-chave de automação com o gatilho correspondente ligado.
+  const elegiveis = input.automations.filter((a) =>
+    input.isStoryReply ? a.triggerStory : a.triggerDm
+  )
+
+  if (elegiveis.length === 0) {
+    return { action: 'ignore', reason: 'nenhuma automacao de mensagem elegivel' }
+  }
+
+  const vencedor = escolherMatch(
+    input.text,
+    elegiveis.map((a) => ({ id: a.id, keywords: a.keywords, matchType: a.matchType }))
+  )
+
+  if (!vencedor) {
+    return { action: 'ignore', reason: 'palavra-chave nao casou' }
+  }
+
+  const automacao = elegiveis.find((a) => a.id === vencedor.id)!
+
+  if (!automacao.welcomeDm) {
+    return { action: 'ignore', reason: 'automacao sem DM de boas-vindas' }
+  }
+
+  return {
+    action: 'enqueue',
+    automationId: automacao.id,
+    drafts: primeiroContato(automacao, {
+      contactIgId: input.fromIgId,
+      commentId: null,
+      mediaId: null,
+      commentCreatedAt: null,
+    }),
+  }
+}
+
+/**
+ * A sequência que sai depois da pessoa tocar no botão: o link e, com o
+ * atraso configurado, o lembrete. Só chega aqui quando o lembrete está
+ * ligado — sem lembrete o link já foi na primeira mensagem.
+ */
+export function followupDrafts(
+  a: AutomationForRouting,
+  contactIgId: string
+): QueueDraft[] {
+  // Automação incompleta (sem link cadastrado) não pode virar uma chamada
+  // real à Meta com botão de URL vazia — mesma proteção de primeiroContato.
+  if (!a.linkUrl) {
+    return []
+  }
+
+  const base = {
+    automationId: a.id,
+    contactIgId,
+    commentId: null,
+    mediaId: null,
+    commentCreatedAt: null,
+    // Daqui para frente é DM comum: a janela de 24h vale e é conferida
+    // no momento do envio, não agora.
+    requiresOpenWindow: true,
+  } as const
+
+  const drafts: QueueDraft[] = [
+    {
+      ...base,
+      kind: 'link',
+      delayMinutes: 0,
+      payload: {
+        type: 'button',
+        text: a.linkText ?? '',
+        buttonLabel: a.linkButtonLabel ?? 'Acessar',
+        buttonUrl: a.linkUrl,
+      },
+    },
+  ]
+
+  if (a.reminderEnabled && a.reminderText) {
+    drafts.push({
+      ...base,
+      kind: 'reminder',
+      delayMinutes: a.reminderDelayMinutes,
+      payload: { type: 'text', text: a.reminderText },
+    })
+  }
+
+  return drafts
+}
