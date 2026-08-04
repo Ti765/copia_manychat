@@ -67,10 +67,18 @@ async function processar(corpoCru: string): Promise<void> {
   const eventos = extrairEventos(JSON.parse(corpoCru), config.ig_user_id)
   if (eventos.length === 0) return
 
-  const { data } = await supabaseAdmin()
+  const { data, error: erroAutomacoes } = await supabaseAdmin()
     .from('automations')
     .select('*')
     .eq('is_active', true)
+
+  // Sem isso, um soluço de conexão faz automacoes virar [], todo evento do
+  // lote é roteado para "ignore", a linha em events já foi inserida com
+  // sucesso mais abaixo, e o endpoint devolve 200 — a Meta nunca reentrega
+  // um evento que na prática nunca foi analisado de verdade.
+  if (erroAutomacoes) {
+    throw new Error(`Falha ao buscar automações ativas: ${erroAutomacoes.message}`)
+  }
 
   const automacoes = (data ?? []).map(paraAutomacaoRoteador)
   let algoEnfileirado = false
@@ -86,16 +94,24 @@ async function processar(corpoCru: string): Promise<void> {
     })
 
     if (erroEvento) {
-      // 23505 = violação de unicidade: o evento já foi processado, não é
-      // erro real. Qualquer outro código (ex: conexão caiu) não pode ser
-      // confundido com duplicidade, senão o evento é perdido em silêncio.
+      // 23505 = já existe: evento duplicado, ignora silenciosamente.
+      // Qualquer outro código é falha real — não pode ser confundido com
+      // duplicata, senão um erro de conexão apaga o evento em silêncio.
       if (erroEvento.code === '23505') continue
-      console.error('[webhook] falha ao registrar evento:', erroEvento.message)
+      console.error('[webhook] falha ao gravar evento:', erroEvento.message)
       continue
     }
 
-    const enfileirou = await tratarEvento(evento, automacoes, config)
-    algoEnfileirado = algoEnfileirado || enfileirou
+    // Um evento com defeito não pode derrubar os outros do mesmo lote: a
+    // Meta manda vários por payload, e cada um já foi gravado em events
+    // acima — se um throw escapasse daqui, os eventos seguintes nunca
+    // seriam processados nem os já enfileirados disparariam a drenagem.
+    try {
+      const enfileirou = await tratarEvento(evento, automacoes, config)
+      algoEnfileirado = algoEnfileirado || enfileirou
+    } catch (erro) {
+      console.error('[webhook] falha ao tratar evento:', (erro as Error).message)
+    }
   }
 
   // Dispara a drenagem já, para o envio parecer instantâneo. A trava
@@ -115,7 +131,25 @@ async function tratarEvento(
   automacoes: AutomationForRouting[],
   config: { ig_user_id: string | null; access_token: string | null }
 ): Promise<boolean> {
-  const contatoExistente = await buscarContato(evento.fromIgId)
+  let contatoExistente = await buscarContato(evento.fromIgId)
+
+  // Mensagem da pessoa abre a janela de 24h, mesmo quando o texto não casa
+  // nenhuma automação — a Meta considera a janela aberta por QUALQUER
+  // mensagem recebida, não só pelas que disparam alguma automação.
+  // Comentário não abre: a Meta trata comentário e conversa como coisas
+  // separadas.
+  //
+  // Precisa existir uma linha de contato para a atualização ter efeito —
+  // por isso garantimos o contato aqui (mesmo que nada acabe casando) em
+  // vez de só criá-lo lá embaixo no caminho de enfileiramento. Sem isso, a
+  // primeira mensagem de alguém que já bate uma automação registraria
+  // last_reply_at ANTES de o contato existir (UPDATE em zero linhas, sem
+  // efeito), e o próprio envio que essa mensagem dispara veria a janela
+  // fechada.
+  if (evento.tipo === 'message') {
+    contatoExistente ??= await garantirContato(evento.fromIgId, null)
+    await registrarRespostaDaPessoa(evento.fromIgId)
+  }
 
   const resultado =
     evento.tipo === 'comment'
@@ -148,16 +182,12 @@ async function tratarEvento(
 
   if (resultado.action === 'ignore') return false
 
-  const contato = await garantirContato(
-    evento.fromIgId,
-    evento.tipo === 'comment' ? evento.fromUsername : null
-  )
-
-  // Mensagem da pessoa abre a janela de 24h. Comentário não abre — a Meta
-  // trata comentário e conversa como coisas separadas.
-  if (evento.tipo === 'message') {
-    await registrarRespostaDaPessoa(evento.fromIgId)
-  }
+  const contato =
+    contatoExistente ??
+    (await garantirContato(
+      evento.fromIgId,
+      evento.tipo === 'comment' ? evento.fromUsername : null
+    ))
 
   if (!contato.username && config.access_token) {
     await completarUsernameFaltante(contato.id, evento.fromIgId, config.access_token)

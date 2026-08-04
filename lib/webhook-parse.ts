@@ -32,12 +32,23 @@ export function extrairEventos(corpo: unknown, ownerIgId: string): EventoRecebid
   const eventos: EventoRecebido[] = []
 
   for (const bruto of raiz.entry) {
+    if (!bruto || typeof bruto !== 'object') continue
+
     const entrada = bruto as {
-      changes?: unknown[]
-      messaging?: unknown[]
+      changes?: unknown
+      messaging?: unknown
     }
 
-    for (const mudancaBruta of entrada.changes ?? []) {
+    // Array.isArray aqui, e não só `?? []`, porque um campo malformado
+    // (objeto, número, null dentro de um item que existe) não pode
+    // derrubar o `for` com "is not iterable" — um único evento ruim no
+    // lote não pode custar os outros.
+    const changes = Array.isArray(entrada.changes) ? entrada.changes : []
+    const messaging = Array.isArray(entrada.messaging) ? entrada.messaging : []
+
+    for (const mudancaBruta of changes) {
+      if (!mudancaBruta || typeof mudancaBruta !== 'object') continue
+
       const mudanca = mudancaBruta as {
         field?: string
         value?: {
@@ -66,7 +77,9 @@ export function extrairEventos(corpo: unknown, ownerIgId: string): EventoRecebid
       })
     }
 
-    for (const mensagemBruta of entrada.messaging ?? []) {
+    for (const mensagemBruta of messaging) {
+      if (!mensagemBruta || typeof mensagemBruta !== 'object') continue
+
       const m = mensagemBruta as {
         sender?: { id?: string }
         message?: {

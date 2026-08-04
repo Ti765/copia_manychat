@@ -47,6 +47,33 @@ describe('extrairEventos — comentario', () => {
     }
     expect(extrairEventos(corpo, DONO)).toEqual([])
   })
+
+  it('descarta comentario sem id', () => {
+    const corpo = {
+      entry: [
+        { id: DONO, changes: [{ field: 'comments', value: { text: 'oi', media: { id: 'm-1' }, from: { id: 'v-1' } } }] },
+      ],
+    }
+    expect(extrairEventos(corpo, DONO)).toEqual([])
+  })
+
+  it('descarta comentario sem from.id', () => {
+    const corpo = {
+      entry: [
+        { id: DONO, changes: [{ field: 'comments', value: { id: 'c-1', text: 'oi', media: { id: 'm-1' } } }] },
+      ],
+    }
+    expect(extrairEventos(corpo, DONO)).toEqual([])
+  })
+
+  it('descarta comentario sem media.id', () => {
+    const corpo = {
+      entry: [
+        { id: DONO, changes: [{ field: 'comments', value: { id: 'c-1', text: 'oi', from: { id: 'v-1' } } }] },
+      ],
+    }
+    expect(extrairEventos(corpo, DONO)).toEqual([])
+  })
 })
 
 describe('extrairEventos — mensagem', () => {
@@ -143,6 +170,20 @@ describe('extrairEventos — mensagem', () => {
     expect(extrairEventos(corpo, DONO)).toEqual([])
   })
 
+  it('descarta por is_echo mesmo vindo de outro remetente que nao o dono', () => {
+    const corpo = {
+      entry: [{ id: DONO, messaging: [{ sender: { id: 'terceiro' }, message: { mid: 'mid-echo', text: 'oi', is_echo: true } }] }],
+    }
+    expect(extrairEventos(corpo, DONO)).toEqual([])
+  })
+
+  it('descarta por remetente ser o dono mesmo sem is_echo', () => {
+    const corpo = {
+      entry: [{ id: DONO, messaging: [{ sender: { id: DONO }, message: { mid: 'mid-dono', text: 'oi' } }] }],
+    }
+    expect(extrairEventos(corpo, DONO)).toEqual([])
+  })
+
   it('descarta mensagem sem mid, que nao daria como deduplicar', () => {
     const corpo = {
       entry: [
@@ -181,6 +222,35 @@ describe('extrairEventos — robustez', () => {
 
   it('entry sem changes nem messaging nao estoura', () => {
     expect(extrairEventos({ entry: [{ id: DONO }] }, DONO)).toEqual([])
+  })
+
+  it('item nulo dentro de entry nao estoura e nao afeta os outros itens', () => {
+    const corpo = {
+      entry: [null, { id: DONO, messaging: [{ sender: { id: 'v-1' }, message: { mid: 'm-1', text: 'oi' } }] }],
+    }
+    expect(extrairEventos(corpo, DONO)).toHaveLength(1)
+  })
+
+  it('changes que nao e array nao estoura', () => {
+    expect(() => extrairEventos({ entry: [{ id: DONO, changes: {} }] }, DONO)).not.toThrow()
+    expect(extrairEventos({ entry: [{ id: DONO, changes: {} }] }, DONO)).toEqual([])
+  })
+
+  it('messaging que nao e array nao estoura', () => {
+    expect(() => extrairEventos({ entry: [{ id: DONO, messaging: 5 }] }, DONO)).not.toThrow()
+    expect(extrairEventos({ entry: [{ id: DONO, messaging: 5 }] }, DONO)).toEqual([])
+  })
+
+  it('item nulo dentro de messaging nao estoura', () => {
+    const corpo = { entry: [{ id: DONO, messaging: [null] }] }
+    expect(() => extrairEventos(corpo, DONO)).not.toThrow()
+    expect(extrairEventos(corpo, DONO)).toEqual([])
+  })
+
+  it('item nulo dentro de changes nao estoura', () => {
+    const corpo = { entry: [{ id: DONO, changes: [null] }] }
+    expect(() => extrairEventos(corpo, DONO)).not.toThrow()
+    expect(extrairEventos(corpo, DONO)).toEqual([])
   })
 
   it('varios eventos no mesmo corpo sao todos extraidos', () => {
