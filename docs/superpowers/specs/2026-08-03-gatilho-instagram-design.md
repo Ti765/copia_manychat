@@ -165,9 +165,9 @@ A resposta privada usa `recipient` por `comment_id` e fura a janela de 24h (uma 
 
 ### Mensagem (DM comum, resposta de story, toque em botão)
 
-Antes de rotear, a borda descarta duas coisas: evento repetido (`external_id`) e **echo** — mensagem enviada pela própria conta, inclusive as que o próprio app manda pela fila (toda mensagem que sai também volta como um evento de echo). Echo nunca é roteado como entrada, mas não é simplesmente ignorado: ele sempre atualiza `last_message_from_me_at`.
+Antes de rotear, a borda descarta evento repetido pelo `external_id` (o `mid` da mensagem).
 
-A parte delicada é diferenciar "echo da minha própria automação" de "echo do dono digitando pelo celular" — sem essa distinção, a primeira mensagem automática que o app manda geraria um echo que o próprio app confundiria com o dono assumindo a conversa, pausando a automação em toda conversa depois do primeiro envio (correção 21). A regra: um echo só marca `automation_paused` quando é possível confirmar positivamente que ele **não** veio do próprio app (comparando o identificador do remetente/app do echo contra o nosso `IG_APP_ID`, se a Meta o disponibilizar nesse evento — verificação pendente, seção 16). Na dúvida, o app **não** pausa sozinho — o dono sempre pode pausar manualmente pelo botão "assumi esta conversa" (seção 12).
+**Sobre echo:** o app assina apenas `comments` e `messages` — nunca `message_echoes`, que é um campo de assinatura separado (seção 16, verificação 3). Consequência: mensagens enviadas pela própria conta **não chegam ao webhook**, então não existe risco de o app ler a própria mensagem como entrada nem de se auto-pausar depois do primeiro envio automático (correção 21, resolvida por configuração). `last_message_from_me_at` é atualizado pelo motor no momento em que ele confirma um envio, não por evento recebido. A pausa por "dono assumiu a conversa" é sempre explícita: botão no painel (seção 12).
 
 Cascata, parando no primeiro que casar:
 
@@ -323,7 +323,7 @@ Blocos que aparecem conforme as opções são ligadas: Gatilhos → Palavras-cha
 
 Os blocos **Link** e **Lembrete** só aparecem depois que a DM de boas-vindas tem texto — sem isso, configurar um lembrete não faria sentido: não existe primeira mensagem para lembrar de nada (correção 22).
 
-**Validação de limites do Instagram (correção 6):** o painel valida em tempo real, com contador na tela, o tamanho de textos, rótulos de botões e opções, e a quantidade de opções por pergunta. Sem isso, a Meta recusa a mensagem no momento do envio e a falha aparece como silêncio. Os números exatos são confirmados na documentação oficial antes da implementação (seção 16).
+**Validação de limites do Instagram (correção 6):** o painel valida em tempo real, com contador na tela, usando os valores confirmados na seção 16 — texto **1000 bytes** (contando bytes, não caracteres, porque acentuada vale 2), texto de template **640 caracteres**, título de botão e de resposta rápida **20 caracteres**, **máximo 13** opções por pergunta e **máximo 3** botões por mensagem. Sem essa validação, a Meta recusa a mensagem no momento do envio e a falha aparece como silêncio.
 
 ### Identidade visual
 
@@ -389,15 +389,56 @@ Telas e chamadas à Meta são validadas do único jeito que vale: comentário re
 
 ---
 
-## 16. Verificações pendentes na documentação da Meta
+## 16. Verificações concluídas na documentação da Meta
 
-Três pontos dependem de detalhe da API e serão confirmados na documentação oficial **antes** de escrever o código correspondente. Cada um tem fallback definido, então nenhum deles bloqueia o projeto:
+As três dúvidas foram fechadas na documentação oficial antes do início da implementação. Duas confirmaram o design; a terceira mudou uma decisão para melhor.
 
-| # | Dúvida | Por que importa | Fallback |
-|---|---|---|---|
-| 1 | O Instagram aceita mensagem com botão de link e em qual formato? (Instagram e Messenger têm formatos diferentes; o "button template" pode ser exclusivo do Messenger) | Se estiver errado, **nenhuma mensagem com link sai** e o app inteiro parece quebrado | Usar o formato de card/template que o Instagram aceita; no pior caso, enviar o link como texto puro |
-| 2 | Limites exatos de caracteres (texto, rótulo de botão, opção de resposta rápida) e quantidade máxima de opções | A Meta recusa no envio e a falha aparece como silêncio | Adotar os limites mais conservadores documentados e validá-los no painel |
-| 3 | A Meta entrega echo para as mensagens que o dono digita pelo celular, e esse evento traz alguma forma de identificar que **não** veio da nossa própria chamada de API (campo de app/remetente)? | Sem essa distinção confiável, o app não sabe se um echo é do dono ou da própria automação — presumir errado pausa tudo depois do primeiro envio automático | Sem confirmação clara: nunca pausar automaticamente por echo. "Assumi a conversa" fica só como botão manual no painel — funciona igual, só não é automático |
+### ✅ 1. O Instagram aceita mensagem com botão de link — `template_type: "button"`
+
+Confirmado: o button template é suportado no Instagram com Login do Instagram, com botões `web_url` e `postback`, de **1 a 3 botões** por mensagem. Formato exato:
+
+```json
+{
+  "recipient": { "id": "<IGSID>" },
+  "message": {
+    "attachment": {
+      "type": "template",
+      "payload": {
+        "template_type": "button",
+        "text": "Aqui está o link que você pediu 👇",
+        "buttons": [
+          { "type": "web_url", "url": "https://exemplo.com", "title": "Acessar" }
+        ]
+      }
+    }
+  }
+}
+```
+
+**Ressalva assumida:** a documentação de resposta privada (`recipient.comment_id`) só exemplifica corpo de texto simples, sem confirmar se aceita template. O cliente da API tenta o formato rico e, se a Meta recusar, reenvia como texto puro com o link embutido (degradação graciosa, coberta por teste). Nenhum lead fica sem resposta por causa disso.
+
+### ✅ 2. Limites exatos
+
+| Limite | Valor oficial | Observação |
+|---|---|---|
+| Mensagem de texto | **1000 bytes** UTF-8 | São **bytes, não caracteres** — cada acentuada ("ç", "ã") consome 2. O validador conta bytes. |
+| Texto do button template | **640 caracteres** | |
+| Botões por template | **1 a 3** | |
+| Respostas rápidas por mensagem | **máximo 13** | Limita o número de opções por pergunta do qualificador |
+| Título da resposta rápida | **20 caracteres** (truncado além disso) | |
+| Título do botão | não documentado | Adotado **20 caracteres**, o mesmo da resposta rápida, por conservadorismo |
+
+### ✅ 3. Echo: resolvido por configuração, não por código
+
+`message_echoes` é um **campo de assinatura de webhook separado** do `messages`. Como o app assina apenas `comments` e `messages` (seção 19, passo 4), **nenhum evento de echo chega** — é impossível o app ler a própria mensagem como entrada ou se auto-pausar depois do primeiro envio.
+
+Isso resolve a correção 21 sem nenhuma lógica de detecção: a borda não precisa distinguir echo próprio de echo do dono, porque não existe echo. O custo é que a pausa automática ao responder pelo celular não acontece — **"assumi esta conversa" fica sendo botão manual no painel** (seção 12), que era o fallback previsto. Assinar `message_echoes` no futuro exigiria reintroduzir a distinção, e não vale o risco.
+
+### Descobertas adicionais incorporadas
+
+- **Resposta privada: apenas uma por comentário**, por regra da Meta. Confirma a necessidade da trava 1 (seção 5) e significa que a segunda tentativa para o mesmo comentário seria recusada pela própria API.
+- **Resposta privada tem limite próprio de 750 chamadas/hora** por conta profissional — bem acima do teto conservador de ~200/hora do app, então o teto do app continua sendo o fator limitante.
+- **Tag `human_agent`**: permite resposta humana até **7 dias** após a última mensagem da pessoa, em vez de 24h. Aplicável à caixa de entrada da Fase 2 (seção 12) — amplia bastante a chance de fechar um lead quente que respondeu há dois dias. Não altera nada do envio automático, que segue restrito a 24h.
 
 ---
 
@@ -426,7 +467,7 @@ Nada aqui tem solução técnica, e o app não vai fingir que tem:
 | Renovação | `GET /refresh_access_token` (semanal) |
 | Perfil | `GET /me?fields=user_id,username,name,profile_picture_url` |
 | Enviar mensagem | `POST /{id}/messages` — `recipient` por `comment_id` (resposta privada) ou por `id` (DM normal) |
-| Assinar webhooks | `POST /{id}/subscribed_apps?subscribed_fields=comments,messages` (no callback do login) |
+| Assinar webhooks | `POST /{id}/subscribed_apps?subscribed_fields=comments,messages` (no callback do login) — **nunca** incluir `message_echoes`, ver seção 16 |
 | Meus posts | `GET /{id}/media` com `id, media_type, media_url, thumbnail_url, caption, permalink, timestamp` |
 | Comentários de um post | `GET /{media-id}/comments` com `id, text, timestamp, username, from` — paginado por `paging.cursors.after` |
 | @ de quem mandou DM | `GET /{igsid}?fields=name,username` |
