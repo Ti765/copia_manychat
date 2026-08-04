@@ -3,6 +3,9 @@ import {
   corpoDeEnvio,
   enviarMensagem,
   buscarUsername,
+  assinarWebhooks,
+  listarMidias,
+  listarComentarios,
   ErroInstagram,
 } from '@/lib/instagram'
 
@@ -144,6 +147,23 @@ describe('enviarMensagem — degradacao graciosa da resposta privada', () => {
     await enviarMensagem('tok', '1', { tipo: 'id', igsid: '99' }, { type: 'text', text: 'oi' })
     expect(chamadas).toHaveLength(1)
   })
+
+  it('erro temporario (429) NAO aciona o fallback: insistir agora so pioraria', async () => {
+    const chamadas = fetchFalso([
+      { status: 429, body: { error: { message: 'rate limit', code: 4 } } },
+    ])
+
+    await expect(
+      enviarMensagem('tok', '1', { tipo: 'comment', commentId: 'c-1' }, {
+        type: 'button',
+        text: 'Aqui está',
+        buttonLabel: 'Acessar',
+        buttonUrl: 'https://exemplo.com',
+      })
+    ).rejects.toMatchObject({ permanente: false })
+
+    expect(chamadas).toHaveLength(1)
+  })
 })
 
 /**
@@ -218,5 +238,44 @@ describe('buscarUsername — melhor esforco', () => {
   it('devolve null em falha de rede', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('rede') }))
     expect(await buscarUsername('tok', '99')).toBeNull()
+  })
+})
+
+describe('assinarWebhooks — nunca inclui message_echoes', () => {
+  it('assina so comments e messages', async () => {
+    const chamadas = fetchFalso([{ status: 200, body: {} }])
+    await assinarWebhooks('tok', '1')
+    expect(chamadas[0].url).toContain('subscribed_fields=comments,messages')
+    expect(chamadas[0].url).not.toContain('message_echoes')
+  })
+})
+
+describe('paginacao — so continua quando existe proxima pagina de verdade', () => {
+  it('devolve o cursor quando paging.next existe', async () => {
+    fetchFalso([
+      {
+        status: 200,
+        body: {
+          data: [{ id: 'm-1', media_type: 'IMAGE', timestamp: '2026-08-01T00:00:00Z' }],
+          paging: { cursors: { after: 'cursor-abc' }, next: 'https://graph.instagram.com/...' },
+        },
+      },
+    ])
+    const r = await listarMidias('tok', '1')
+    expect(r.proximo).toBe('cursor-abc')
+  })
+
+  it('devolve null quando o cursor existe mas nao ha paging.next — senao a varredura nunca termina', async () => {
+    fetchFalso([
+      {
+        status: 200,
+        body: {
+          data: [{ id: 'c-1', text: 'oi', timestamp: '2026-08-01T00:00:00Z' }],
+          paging: { cursors: { after: 'cursor-que-nao-deveria-ser-usado' } },
+        },
+      },
+    ])
+    const r = await listarComentarios('tok', 'm-1')
+    expect(r.proximo).toBeNull()
   })
 })

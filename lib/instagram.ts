@@ -126,7 +126,13 @@ export async function enviarMensagem(
     // simples, sem confirmar se aceita template. Se ela recusar o formato
     // rico, reenviamos como texto puro com o link embutido — melhor um
     // link clicável no texto que lead nenhum.
-    if (destino.tipo === 'comment' && rico && erro instanceof ErroInstagram) {
+    //
+    // erro.permanente é obrigatório aqui, não só "é ErroInstagram": um 429
+    // ou uma queda de conexão (status 0) são temporários — insistir na
+    // hora soma pressão num rate limit, ou pior, duplica a mensagem se a
+    // primeira tentativa já tiver sido entregue antes do erro de rede.
+    // Só um 4xx definitivo (a Meta recusou o FORMATO) justifica o fallback.
+    if (destino.tipo === 'comment' && rico && erro instanceof ErroInstagram && erro.permanente) {
       await chamar(url, {
         method: 'POST',
         corpo: corpoDeEnvio(destino, { type: 'text', text: textoSimples(payload) }),
