@@ -1,0 +1,39 @@
+import { createHmac, timingSafeEqual } from 'node:crypto'
+
+export function assinar(corpoCru: string, appSecret: string): string {
+  const hex = createHmac('sha256', appSecret).update(corpoCru, 'utf8').digest('hex')
+  return `sha256=${hex}`
+}
+
+/**
+ * Valida o X-Hub-Signature-256 contra o corpo CRU da requisição.
+ *
+ * O corpo precisa ser exatamente os bytes recebidos: qualquer
+ * reserialização (JSON.parse seguido de JSON.stringify) muda o resultado
+ * e faz todo evento legítimo ser rejeitado.
+ *
+ * A comparação é em tempo constante para que o tempo de resposta não
+ * revele quantos caracteres iniciais um atacante acertou.
+ */
+export function verificarAssinatura(
+  corpoCru: string,
+  header: string | null,
+  appSecret: string
+): boolean {
+  if (!header?.startsWith('sha256=')) return false
+
+  const recebida = header.slice('sha256='.length)
+  if (!recebida) return false
+
+  const esperada = assinar(corpoCru, appSecret).slice('sha256='.length)
+
+  // Comparamos as strings hex como bytes utf8, não como hex decodificado:
+  // Buffer.from('zz…', 'hex') devolve buffer curto em silêncio e o
+  // timingSafeEqual estouraria com tamanhos diferentes.
+  const a = Buffer.from(recebida, 'utf8')
+  const b = Buffer.from(esperada, 'utf8')
+
+  if (a.length !== b.length) return false
+
+  return timingSafeEqual(a, b)
+}
