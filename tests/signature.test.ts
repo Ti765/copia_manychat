@@ -47,4 +47,9 @@ describe('verificarAssinatura', () => {
     expect(verificarAssinatura(comAcento, assinatura, SEGREDO)).toBe(true)
     expect(verificarAssinatura('{"texto":"promocao"}', assinatura, SEGREDO)).toBe(false)
   })
+
+  it('recusa header com outro esquema de hash', () => {
+    expect(verificarAssinatura(CORPO, 'sha1=' + 'a'.repeat(40), SEGREDO)).toBe(false)
+    expect(verificarAssinatura(CORPO, 'SHA256=' + 'a'.repeat(64), SEGREDO)).toBe(false)
+  })
 })
