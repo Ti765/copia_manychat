@@ -1,0 +1,13 @@
+@import "tailwindcss";
+
+@theme {
+  --color-marca: #1B43FF;
+  --color-marca-escura: #0A27CC;
+  --color-preto: #0A0A0A;
+  --font-sans: var(--font-montserrat), ui-sans-serif, system-ui, sans-serif;
+}
+
+body {
+  background-color: #ffffff;
+  color: var(--color-preto);
+}
