@@ -146,49 +146,60 @@ describe('enviarMensagem — degradacao graciosa da resposta privada', () => {
   })
 })
 
+/**
+ * Espera que a promessa rejeite com ErroInstagram e devolve o erro já
+ * tipado. Sem isso, `.catch((e) => e as ErroInstagram)` sobre uma
+ * `Promise<void>` produz `Promise<void | ErroInstagram>` e o tsc recusa
+ * qualquer acesso a `.permanente`/`.message` no resultado.
+ */
+async function erroDe(promessa: Promise<unknown>): Promise<ErroInstagram> {
+  try {
+    await promessa
+  } catch (e) {
+    if (e instanceof ErroInstagram) return e
+    throw e
+  }
+  throw new Error('esperava que a promessa rejeitasse com ErroInstagram')
+}
+
 describe('ErroInstagram — classificacao temporario x permanente', () => {
   it('429 e temporario', async () => {
     fetchFalso([{ status: 429, body: { error: { message: 'rate limit', code: 4 } } }])
-    const erro = await enviarMensagem('tok', '1', { tipo: 'id', igsid: '9' }, {
-      type: 'text',
-      text: 'oi',
-    }).catch((e) => e as ErroInstagram)
+    const erro = await erroDe(
+      enviarMensagem('tok', '1', { tipo: 'id', igsid: '9' }, { type: 'text', text: 'oi' })
+    )
     expect(erro.permanente).toBe(false)
   })
 
   it('500 e temporario', async () => {
     fetchFalso([{ status: 500, body: { error: { message: 'servidor', code: 2 } } }])
-    const erro = await enviarMensagem('tok', '1', { tipo: 'id', igsid: '9' }, {
-      type: 'text',
-      text: 'oi',
-    }).catch((e) => e as ErroInstagram)
+    const erro = await erroDe(
+      enviarMensagem('tok', '1', { tipo: 'id', igsid: '9' }, { type: 'text', text: 'oi' })
+    )
     expect(erro.permanente).toBe(false)
   })
 
   it('400 e permanente: tentar de novo nunca vai passar', async () => {
     fetchFalso([{ status: 400, body: { error: { message: 'bloqueado', code: 10 } } }])
-    const erro = await enviarMensagem('tok', '1', { tipo: 'id', igsid: '9' }, {
-      type: 'text',
-      text: 'oi',
-    }).catch((e) => e as ErroInstagram)
+    const erro = await erroDe(
+      enviarMensagem('tok', '1', { tipo: 'id', igsid: '9' }, { type: 'text', text: 'oi' })
+    )
     expect(erro.permanente).toBe(true)
   })
 
   it('falha de rede e temporaria', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('fetch failed') }))
-    const erro = await enviarMensagem('tok', '1', { tipo: 'id', igsid: '9' }, {
-      type: 'text',
-      text: 'oi',
-    }).catch((e) => e as ErroInstagram)
+    const erro = await erroDe(
+      enviarMensagem('tok', '1', { tipo: 'id', igsid: '9' }, { type: 'text', text: 'oi' })
+    )
     expect(erro.permanente).toBe(false)
   })
 
   it('mensagem do erro guarda o texto que a Meta devolveu', async () => {
     fetchFalso([{ status: 400, body: { error: { message: 'usuario bloqueou', code: 10 } } }])
-    const erro = await enviarMensagem('tok', '1', { tipo: 'id', igsid: '9' }, {
-      type: 'text',
-      text: 'oi',
-    }).catch((e) => e as ErroInstagram)
+    const erro = await erroDe(
+      enviarMensagem('tok', '1', { tipo: 'id', igsid: '9' }, { type: 'text', text: 'oi' })
+    )
     expect(erro.message).toMatch(/usuario bloqueou/)
   })
 })
