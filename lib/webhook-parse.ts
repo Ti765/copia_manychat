@@ -1,0 +1,104 @@
+export type EventoRecebido =
+  | {
+      tipo: 'comment'
+      externalId: string
+      commentId: string
+      commentText: string
+      commentCreatedAt: string
+      mediaId: string
+      fromIgId: string
+      fromUsername: string | null
+    }
+  | {
+      tipo: 'message'
+      externalId: string
+      fromIgId: string
+      text: string | null
+      quickReplyPayload: string | null
+      isStoryReply: boolean
+    }
+
+/**
+ * Traduz o corpo do webhook da Meta para eventos internos.
+ *
+ * Tolerante de propósito: campo faltando é descartado em silêncio em vez
+ * de estourar. Um evento malformado não pode derrubar o webhook, senão a
+ * Meta passa a considerar o endpoint instável e reduz a entrega.
+ */
+export function extrairEventos(corpo: unknown, ownerIgId: string): EventoRecebido[] {
+  const raiz = corpo as { entry?: unknown[] } | null
+  if (!raiz?.entry || !Array.isArray(raiz.entry)) return []
+
+  const eventos: EventoRecebido[] = []
+
+  for (const bruto of raiz.entry) {
+    const entrada = bruto as {
+      changes?: unknown[]
+      messaging?: unknown[]
+    }
+
+    for (const mudancaBruta of entrada.changes ?? []) {
+      const mudanca = mudancaBruta as {
+        field?: string
+        value?: {
+          id?: string
+          text?: string
+          timestamp?: string
+          media?: { id?: string }
+          from?: { id?: string; username?: string }
+        }
+      }
+
+      if (mudanca.field !== 'comments') continue
+
+      const v = mudanca.value
+      if (!v?.id || !v.from?.id || !v.media?.id) continue
+
+      eventos.push({
+        tipo: 'comment',
+        externalId: v.id,
+        commentId: v.id,
+        commentText: v.text ?? '',
+        commentCreatedAt: v.timestamp ?? new Date().toISOString(),
+        mediaId: v.media.id,
+        fromIgId: v.from.id,
+        fromUsername: v.from.username ?? null,
+      })
+    }
+
+    for (const mensagemBruta of entrada.messaging ?? []) {
+      const m = mensagemBruta as {
+        sender?: { id?: string }
+        message?: {
+          mid?: string
+          text?: string
+          is_echo?: boolean
+          quick_reply?: { payload?: string }
+          reply_to?: { story?: unknown }
+          attachments?: unknown[]
+        }
+      }
+
+      const remetente = m.sender?.id
+      const msg = m.message
+
+      if (!remetente || !msg?.mid) continue
+
+      // Não assinamos message_echoes, então isso não deveria chegar — mas
+      // se chegar, tratar como entrada faria a IA responder às próprias
+      // falas do dono.
+      if (msg.is_echo || remetente === ownerIgId) continue
+
+      eventos.push({
+        tipo: 'message',
+        externalId: msg.mid,
+        fromIgId: remetente,
+        text: msg.text ?? null,
+        quickReplyPayload: msg.quick_reply?.payload ?? null,
+        isStoryReply: Boolean(msg.reply_to?.story),
+      })
+    }
+  }
+
+  return eventos
+}
