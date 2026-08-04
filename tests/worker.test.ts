@@ -45,19 +45,35 @@ describe('drenar — caminho felizes', () => {
     expect(d.marcarEnviada).toHaveBeenCalledWith('q-1')
   })
 
-  it('resgata linhas travadas antes de comecar', async () => {
-    const d = deps({ resgatarTravadas: vi.fn(async () => 3) })
+  it('resgata linhas travadas antes de travar um lote novo', async () => {
+    const ordem: string[] = []
+    const d = deps({
+      resgatarTravadas: vi.fn(async () => {
+        ordem.push('resgatar')
+        return 3
+      }),
+      travarLote: vi.fn(async () => {
+        ordem.push('travar')
+        return []
+      }),
+    })
     const r = await drenar(d)
     expect(r.resgatadas).toBe(3)
-    expect(d.resgatarTravadas).toHaveBeenCalled()
+    expect(ordem).toEqual(['resgatar', 'travar'])
   })
 
-  it('espera entre envios para respeitar o ritmo de ~2 por segundo', async () => {
+  it('nao espera antes do primeiro envio, so entre envios subsequentes', async () => {
     const d = deps({
       travarLote: vi.fn(async () => [linha({ id: 'a' }), linha({ id: 'b' })]),
     })
     await drenar(d)
-    expect(d.esperar).toHaveBeenCalled()
+    expect(d.esperar).toHaveBeenCalledTimes(1)
+  })
+
+  it('lote de uma linha so nao gera nenhuma espera', async () => {
+    const d = deps({ travarLote: vi.fn(async () => [linha()]) })
+    await drenar(d)
+    expect(d.esperar).not.toHaveBeenCalled()
   })
 })
 
@@ -157,5 +173,20 @@ describe('drenar — teto de 200 DMs por hora', () => {
     })
     await drenar(d)
     expect(d.reagendarTentativa).toHaveBeenCalled()
+  })
+
+  it('linha que nao conta no teto ainda sai depois de uma que foi bloqueada', async () => {
+    const d = deps({
+      travarLote: vi.fn(async () => [
+        linha({ id: 'a', kind: 'dm' }),
+        linha({ id: 'b', kind: 'public_reply', comment_id: 'c-1', requires_open_window: false }),
+      ]),
+      dmsNaUltimaHora: vi.fn(async () => 200),
+    })
+    const r = await drenar(d)
+    expect(r.enviadas).toBe(1)
+    expect(r.reagendadas).toBe(1)
+    expect(d.enviar).toHaveBeenCalledTimes(1)
+    expect(d.enviar).toHaveBeenCalledWith(expect.objectContaining({ id: 'b' }))
   })
 })
