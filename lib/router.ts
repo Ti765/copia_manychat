@@ -119,9 +119,10 @@ export function primeiroContato(
     mediaId: alvo.mediaId,
     commentCreatedAt: alvo.commentCreatedAt,
     delayMinutes: 0,
-    // Resposta privada tem prazo próprio (7 dias do comentário) e DM de
-    // primeiro contato responde a uma mensagem que a pessoa acabou de
-    // mandar — nos dois casos a janela está aberta por definição.
+    // Resposta privada não tem conceito de janela de 24h — tem prazo
+    // próprio (7 dias do comentário, checado na fila). DM de primeiro
+    // contato não precisa checar porque responde a uma mensagem que a
+    // pessoa acabou de mandar, então a janela está necessariamente aberta.
     requiresOpenWindow: false,
   } as const
 
@@ -140,6 +141,15 @@ export function primeiroContato(
     ]
   }
 
+  // Sem lembrete, o link vai já nesta mensagem — mas só se ele existir.
+  // Automação mal configurada (sem lembrete e sem link) não pode virar
+  // uma chamada real à Meta com botão de URL vazia: isso manda uma
+  // mensagem quebrada para uma pessoa de verdade. Trata como automação
+  // incompleta e não enfileira nada.
+  if (!a.linkUrl) {
+    return []
+  }
+
   return [
     {
       ...base,
@@ -147,7 +157,7 @@ export function primeiroContato(
         type: 'button',
         text: texto,
         buttonLabel: a.linkButtonLabel ?? 'Acessar',
-        buttonUrl: a.linkUrl ?? '',
+        buttonUrl: a.linkUrl,
       },
     },
   ]

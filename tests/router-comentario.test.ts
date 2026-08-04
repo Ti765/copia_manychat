@@ -192,6 +192,15 @@ describe('routeComment — desempate entre automações', () => {
   })
 })
 
+describe('routeComment — automação incompleta', () => {
+  it('sem lembrete e sem link, nada é enfileirado', () => {
+    const r = routeComment(
+      entrada({ automations: [automacao({ reminderEnabled: false, linkUrl: null })] })
+    )
+    expect(r.action).toBe('ignore')
+  })
+})
+
 describe('routeComment — opt-out e pausa', () => {
   const pessoa = (over: Partial<ContactState>): ContactState => ({
     igUserId: 'visitante-1',
