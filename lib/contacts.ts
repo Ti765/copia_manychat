@@ -16,11 +16,13 @@ const CAMPOS =
   'id, ig_user_id, username, last_reply_at, last_automation_id, opted_out, automation_paused'
 
 export async function buscarContato(igUserId: string): Promise<ContatoRegistro | null> {
-  const { data } = await supabaseAdmin()
+  const { data, error } = await supabaseAdmin()
     .from('contacts')
     .select(CAMPOS)
     .eq('ig_user_id', igUserId)
     .maybeSingle()
+
+  if (error) throw new Error(`Falha ao buscar contato: ${error.message}`)
 
   return (data as ContatoRegistro | null) ?? null
 }
@@ -94,21 +96,31 @@ export async function registrarEnvioMeu(contactId: string): Promise<void> {
 
 /**
  * O evento de DM e de resposta de story só traz o id numérico. Sem esta
- * busca o painel mostra números em vez do @. Melhor esforço: falhar aqui
- * não pode travar o envio.
+ * busca o painel mostra números em vez do @. Melhor esforço DE VERDADE:
+ * qualquer falha (Graph API ou banco) é engolida e logada — nunca pode
+ * derrubar o processamento do evento por causa de um dado cosmético.
  */
 export async function completarUsernameFaltante(
   contatoId: string,
   igUserId: string,
   token: string
 ): Promise<void> {
-  const username = await buscarUsername(token, igUserId)
-  if (!username) return
+  try {
+    const username = await buscarUsername(token, igUserId)
+    if (!username) return
 
-  await supabaseAdmin()
-    .from('contacts')
-    .update({ username, updated_at: new Date().toISOString() })
-    .eq('id', contatoId)
+    const { error } = await supabaseAdmin()
+      .from('contacts')
+      .update({ username, updated_at: new Date().toISOString() })
+      .eq('id', contatoId)
+
+    if (error) throw new Error(error.message)
+  } catch (erro) {
+    console.error(
+      '[contacts] falha ao completar username (melhor esforço, ignorado):',
+      erro instanceof Error ? erro.message : String(erro)
+    )
+  }
 }
 
 export function paraEstadoRoteador(c: ContatoRegistro | null): ContactState | null {

@@ -4,11 +4,12 @@ import { lerConfig, gravarConfig } from '@/lib/config'
 import { renovarToken } from '@/lib/instagram'
 import { expiraEm } from '@/lib/oauth'
 import { podeRenovar } from '@/lib/token'
+import { compararConstante } from '@/lib/signature'
 
 export const dynamic = 'force-dynamic'
 
 export async function POST(request: Request) {
-  if (request.headers.get('authorization') !== `Bearer ${getEnv().CRON_SECRET}`) {
+  if (!compararConstante(request.headers.get('authorization'), `Bearer ${getEnv().CRON_SECRET}`)) {
     return NextResponse.json({ erro: 'não autorizado' }, { status: 401 })
   }
 

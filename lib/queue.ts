@@ -22,6 +22,14 @@ export const TIPOS_DE_MENSAGEM: QueueKind[] = [
   'manual',
 ]
 
+/**
+ * Tipos que contam no teto de mensagens/hora. Diferente de
+ * TIPOS_DE_MENSAGEM (que é sobre a janela de 24h): private_reply não tem
+ * janela de 24h, mas passa pela mesma API de mensagens da Meta e conta
+ * nos limites de mensageria como qualquer DM.
+ */
+export const TIPOS_QUE_CONTAM_NO_TETO: QueueKind[] = [...TIPOS_DE_MENSAGEM, 'private_reply']
+
 export interface LinhaFila {
   id: string
   contact_id: string | null
@@ -198,12 +206,60 @@ export async function resgatarTravadas(): Promise<number> {
 export async function dmsNaUltimaHora(): Promise<number> {
   const desde = new Date(Date.now() - 60 * 60 * 1000).toISOString()
 
-  const { count } = await supabaseAdmin()
+  const { count, error } = await supabaseAdmin()
     .from('queue')
     .select('id', { count: 'exact', head: true })
     .eq('status', 'sent')
     .gte('sent_at', desde)
-    .in('kind', TIPOS_DE_MENSAGEM)
+    .in('kind', TIPOS_QUE_CONTAM_NO_TETO)
+
+  // Falha ao contar não pode virar "zero enviadas": isso liberaria o teto
+  // por engano bem na hora em que ele mais protege a conta contra
+  // restrição da Meta. Falha fechado.
+  if (error) return TETO_DMS_POR_HORA
 
   return count ?? 0
+}
+
+/**
+ * Reagendamento específico para bloqueio por teto — diferente de
+ * reagendarTentativa, que é para FALHA de envio. claim_queue_batch
+ * incrementa attempts em todo claim, então uma linha bloqueada pelo teto
+ * já "gastou" uma tentativa sem nunca ter sido enviada; sem devolver isso,
+ * 3 bloqueios por teto esgotam o orçamento de retentativas de verdade.
+ * Também não grava `error`: a linha não falhou, só esperou a vez.
+ */
+export async function reagendarPorTeto(id: string, attempts: number): Promise<void> {
+  const quando = new Date(Date.now() + 2 * 60_000)
+
+  await supabaseAdmin()
+    .from('queue')
+    .update({
+      status: 'pending',
+      claimed_at: null,
+      attempts: Math.max(0, attempts - 1),
+      scheduled_for: quando.toISOString(),
+    })
+    .eq('id', id)
+}
+
+/**
+ * Trava de execução única: só uma drenagem roda por vez, mesmo que o cron
+ * de minuto e o after() do webhook disparem ao mesmo tempo. 180s de folga
+ * é generoso perto do corte de 10s da Vercel — se uma execução morrer sem
+ * chamar destravarDrenagem, a próxima destrava sozinha depois disso.
+ */
+export async function tentarTravarDrenagem(): Promise<boolean> {
+  const { data, error } = await supabaseAdmin().rpc('try_lock_drain', {
+    p_stale_after_seconds: 180,
+  })
+
+  if (error) throw new Error(`Falha ao tentar travar a drenagem: ${error.message}`)
+
+  return data === true
+}
+
+export async function destravarDrenagem(): Promise<void> {
+  const { error } = await supabaseAdmin().rpc('unlock_drain')
+  if (error) throw new Error(`Falha ao destravar a drenagem: ${error.message}`)
 }

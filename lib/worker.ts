@@ -1,5 +1,10 @@
 import { ErroInstagram } from './instagram'
-import { MAX_TENTATIVAS, TETO_DMS_POR_HORA, TIPOS_DE_MENSAGEM, type LinhaFila } from './queue'
+import {
+  MAX_TENTATIVAS,
+  TETO_DMS_POR_HORA,
+  TIPOS_QUE_CONTAM_NO_TETO,
+  type LinhaFila,
+} from './queue'
 
 export interface DependenciasWorker {
   travarLote: (limite: number) => Promise<LinhaFila[]>
@@ -12,6 +17,7 @@ export interface DependenciasWorker {
   marcarPulada: (id: string, motivo: string) => Promise<void>
   marcarFalha: (id: string, erro: string) => Promise<void>
   reagendarTentativa: (id: string, erro: string, attempts: number) => Promise<void>
+  reagendarPorTeto: (id: string, attempts: number) => Promise<void>
   dmsNaUltimaHora: () => Promise<number>
   resgatarTravadas: () => Promise<number>
   esperar: (ms: number) => Promise<void>
@@ -37,6 +43,12 @@ const INTERVALO_MS = 500
  */
 const LOTE_PADRAO = 10
 
+function classificarErro(erro: unknown): { mensagem: string; permanente: boolean } {
+  const mensagem = erro instanceof Error ? erro.message : String(erro)
+  const permanente = erro instanceof ErroInstagram ? erro.permanente : true
+  return { mensagem, permanente }
+}
+
 export async function drenar(
   deps: DependenciasWorker,
   limite = LOTE_PADRAO
@@ -60,21 +72,42 @@ export async function drenar(
   let primeira = true
 
   for (const linha of linhas) {
-    const contaNoTeto = TIPOS_DE_MENSAGEM.includes(linha.kind)
+    const contaNoTeto = TIPOS_QUE_CONTAM_NO_TETO.includes(linha.kind)
 
     if (contaNoTeto && enviadasNaHora >= TETO_DMS_POR_HORA) {
       resumo.travadoPorTeto = true
-      // Devolve para a fila em vez de deixar travada em 'sending'.
-      await deps.reagendarTentativa(
-        linha.id,
-        `Teto de ${TETO_DMS_POR_HORA} mensagens por hora atingido. Reagendada.`,
-        linha.attempts
-      )
+      // Devolve para a fila em vez de deixar travada em 'sending', sem
+      // gastar o orçamento de tentativas (isto não é uma falha de envio).
+      await deps.reagendarPorTeto(linha.id, linha.attempts)
       resumo.reagendadas++
       continue
     }
 
-    const permissao = await deps.podeEnviarLinha(linha, deps.agora())
+    // Isolado do resto do lote: uma falha aqui (ex: erro de banco ao
+    // buscar o contato para checar a janela de 24h) não pode derrubar as
+    // linhas seguintes — trata como o mesmo tipo de falha temporária que
+    // um erro de envio, reagendando ou desistindo pelo mesmo orçamento de
+    // tentativas.
+    let permissao: { ok: true } | { ok: false; motivo: string }
+    try {
+      permissao = await deps.podeEnviarLinha(linha, deps.agora())
+    } catch (erro) {
+      // Nunca é ErroInstagram aqui — podeEnviarLinha só lê o banco, não
+      // fala com a Meta — então classificarErro sempre devolveria
+      // permanente=true e nunca reagendaria. O orçamento de tentativas já
+      // limita o retrabalho, então basta ele para decidir entre reagendar
+      // e desistir.
+      const mensagem = erro instanceof Error ? erro.message : String(erro)
+      if (linha.attempts >= MAX_TENTATIVAS) {
+        await deps.marcarFalha(linha.id, mensagem)
+        resumo.falhas++
+      } else {
+        await deps.reagendarTentativa(linha.id, mensagem, linha.attempts)
+        resumo.reagendadas++
+      }
+      continue
+    }
+
     if (!permissao.ok) {
       await deps.marcarPulada(linha.id, permissao.motivo)
       resumo.puladas++
@@ -86,12 +119,8 @@ export async function drenar(
 
     try {
       await deps.enviar(linha)
-      await deps.marcarEnviada(linha.id)
-      resumo.enviadas++
-      if (contaNoTeto) enviadasNaHora++
     } catch (erro) {
-      const mensagem = erro instanceof Error ? erro.message : String(erro)
-      const permanente = erro instanceof ErroInstagram ? erro.permanente : true
+      const { mensagem, permanente } = classificarErro(erro)
       const acabaramTentativas = linha.attempts >= MAX_TENTATIVAS
 
       if (permanente || acabaramTentativas) {
@@ -101,6 +130,25 @@ export async function drenar(
         await deps.reagendarTentativa(linha.id, mensagem, linha.attempts)
         resumo.reagendadas++
       }
+      continue
+    }
+
+    // A partir daqui a mensagem JÁ FOI ENVIADA DE VERDADE — nada abaixo
+    // pode reagendar nem falhar esta linha, senão a próxima rodada manda a
+    // MESMA mensagem de novo para uma pessoa real.
+    resumo.enviadas++
+    if (contaNoTeto) enviadasNaHora++
+
+    try {
+      await deps.marcarEnviada(linha.id)
+    } catch (erro) {
+      // Fica travada em 'sending'; o resgate de linha travada (5 min)
+      // resolve sozinho, do mesmo jeito que resolveria se o processo
+      // tivesse morrido aqui por corte da Vercel.
+      console.error(
+        `[worker] enviada mas falha ao registrar (linha ${linha.id}):`,
+        erro instanceof Error ? erro.message : String(erro)
+      )
     }
   }
 

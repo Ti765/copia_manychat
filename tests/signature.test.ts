@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { assinar, verificarAssinatura } from '@/lib/signature'
+import { assinar, compararConstante, verificarAssinatura } from '@/lib/signature'
 
 const SEGREDO = 'segredo-do-app'
 const CORPO = '{"object":"instagram","entry":[{"id":"123"}]}'
@@ -51,5 +51,24 @@ describe('verificarAssinatura', () => {
   it('recusa header com outro esquema de hash', () => {
     expect(verificarAssinatura(CORPO, 'sha1=' + 'a'.repeat(40), SEGREDO)).toBe(false)
     expect(verificarAssinatura(CORPO, 'SHA256=' + 'a'.repeat(64), SEGREDO)).toBe(false)
+  })
+})
+
+describe('compararConstante', () => {
+  it('aceita quando os valores batem', () => {
+    expect(compararConstante('segredo-123', 'segredo-123')).toBe(true)
+  })
+
+  it('recusa quando os valores nao batem', () => {
+    expect(compararConstante('segredo-errado', 'segredo-123')).toBe(false)
+  })
+
+  it('recusa quando recebido e nulo', () => {
+    expect(compararConstante(null, 'segredo-123')).toBe(false)
+  })
+
+  it('recusa comprimentos diferentes sem estourar', () => {
+    expect(() => compararConstante('curto', 'um-valor-bem-mais-longo')).not.toThrow()
+    expect(compararConstante('curto', 'um-valor-bem-mais-longo')).toBe(false)
   })
 })

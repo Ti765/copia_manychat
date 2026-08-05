@@ -1,5 +1,40 @@
-import { describe, it, expect } from 'vitest'
-import { paraEstadoRoteador, type ContatoRegistro } from '@/lib/contacts'
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+
+const estado = vi.hoisted(() => ({
+  erroBusca: null as { message: string } | null,
+  erroUpdate: null as { message: string } | null,
+}))
+
+vi.mock('@/lib/supabase', () => ({
+  supabaseAdmin: () => ({
+    from: () => ({
+      select: () => ({
+        eq: () => ({
+          maybeSingle: async () => ({ data: null, error: estado.erroBusca }),
+        }),
+      }),
+      update: () => ({
+        eq: async () => ({ error: estado.erroUpdate }),
+      }),
+    }),
+  }),
+}))
+
+vi.mock('@/lib/instagram', () => ({
+  buscarUsername: vi.fn(async () => 'joao'),
+}))
+
+beforeEach(() => {
+  estado.erroBusca = null
+  estado.erroUpdate = null
+})
+
+import {
+  buscarContato,
+  completarUsernameFaltante,
+  paraEstadoRoteador,
+  type ContatoRegistro,
+} from '@/lib/contacts'
 import { diasParaVencer } from '@/lib/config'
 
 const AGORA = new Date('2026-08-04T12:00:00Z')
@@ -50,5 +85,19 @@ describe('diasParaVencer', () => {
 
   it('devolve null quando nao existe data (Instagram nunca conectado)', () => {
     expect(diasParaVencer(null, AGORA)).toBeNull()
+  })
+})
+
+describe('buscarContato — propaga erro de banco', () => {
+  it('lanca quando a consulta falha, em vez de devolver null como se nao existisse', async () => {
+    estado.erroBusca = { message: 'conexao perdida' }
+    await expect(buscarContato('99')).rejects.toThrow(/conexao perdida/)
+  })
+})
+
+describe('completarUsernameFaltante — melhor esforco de verdade', () => {
+  it('nao lanca quando o update falha, so loga', async () => {
+    estado.erroUpdate = { message: 'timeout' }
+    await expect(completarUsernameFaltante('ct-1', '99', 'tok')).resolves.toBeUndefined()
   })
 })

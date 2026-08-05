@@ -3,14 +3,18 @@ import { getEnv } from '@/lib/env'
 import { lerConfig } from '@/lib/config'
 import { buscarContato, registrarEnvioMeu } from '@/lib/contacts'
 import { enviarMensagem, responderComentario } from '@/lib/instagram'
+import { compararConstante } from '@/lib/signature'
 import {
   dmsNaUltimaHora,
+  destravarDrenagem,
   marcarEnviada,
   marcarFalha,
   marcarPulada,
   podeEnviar,
+  reagendarPorTeto,
   reagendarTentativa,
   resgatarTravadas,
+  tentarTravarDrenagem,
   travarLote,
   type LinhaFila,
 } from '@/lib/queue'
@@ -19,8 +23,7 @@ import { drenar } from '@/lib/worker'
 export const dynamic = 'force-dynamic'
 
 function autorizado(request: Request): boolean {
-  const esperado = `Bearer ${getEnv().CRON_SECRET}`
-  return request.headers.get('authorization') === esperado
+  return compararConstante(request.headers.get('authorization'), `Bearer ${getEnv().CRON_SECRET}`)
 }
 
 export async function POST(request: Request) {
@@ -38,46 +41,76 @@ export async function POST(request: Request) {
 
   const { token, igUserId } = { token: config.access_token, igUserId: config.ig_user_id }
 
-  const resumo = await drenar({
-    travarLote,
-    resgatarTravadas,
-    dmsNaUltimaHora,
-    marcarEnviada,
-    marcarPulada,
-    marcarFalha,
-    reagendarTentativa,
-    agora: () => new Date(),
-    esperar: (ms) => new Promise((r) => setTimeout(r, ms)),
+  // O cron de minuto e o after() do webhook podem bater ao mesmo tempo —
+  // sem esta trava, duas execuções em paralelo leem o teto de 200/h
+  // separadamente e juntas furam o limite.
+  if (!(await tentarTravarDrenagem())) {
+    return NextResponse.json({ pulado: 'outra drenagem em andamento' })
+  }
 
-    podeEnviarLinha: async (linha, agora) => {
-      const contato = linha.contact_ig_id
-        ? await buscarContato(linha.contact_ig_id)
-        : null
+  try {
+    const resumo = await drenar({
+      travarLote,
+      resgatarTravadas,
+      dmsNaUltimaHora,
+      marcarEnviada,
+      marcarPulada,
+      marcarFalha,
+      reagendarTentativa,
+      reagendarPorTeto,
+      agora: () => new Date(),
+      esperar: (ms) => new Promise((r) => setTimeout(r, ms)),
 
-      return podeEnviar(
-        linha,
-        contato ? { lastReplyAt: contato.last_reply_at } : null,
-        agora
-      )
-    },
+      podeEnviarLinha: async (linha, agora) => {
+        const contato = linha.contact_ig_id
+          ? await buscarContato(linha.contact_ig_id)
+          : null
 
-    enviar: async (linha: LinhaFila) => {
-      if (linha.kind === 'public_reply') {
-        if (!linha.comment_id) throw new Error('resposta pública sem comment_id')
-        await responderComentario(token, linha.comment_id, linha.payload.text)
-        return
-      }
+        return podeEnviar(
+          linha,
+          contato ? { lastReplyAt: contato.last_reply_at } : null,
+          agora
+        )
+      },
 
-      const destino =
-        linha.kind === 'private_reply' && linha.comment_id
-          ? ({ tipo: 'comment', commentId: linha.comment_id } as const)
-          : ({ tipo: 'id', igsid: linha.contact_ig_id ?? '' } as const)
+      enviar: async (linha: LinhaFila) => {
+        if (linha.kind === 'public_reply') {
+          if (!linha.comment_id) throw new Error('resposta pública sem comment_id')
+          await responderComentario(token, linha.comment_id, linha.payload.text)
+          return
+        }
 
-      await enviarMensagem(token, igUserId, destino, linha.payload)
+        if (linha.kind === 'private_reply') {
+          if (!linha.comment_id) throw new Error('resposta privada sem comment_id')
+          await enviarMensagem(
+            token,
+            igUserId,
+            { tipo: 'comment', commentId: linha.comment_id },
+            linha.payload
+          )
+        } else {
+          // Nunca mandar um destinatário vazio para a Meta: se a linha não
+          // tem contact_ig_id, é uma inconsistência de dados que precisa
+          // falhar localmente (a mesma proteção que já existe acima para
+          // public_reply sem comment_id), não virar uma chamada real com
+          // igsid: ''.
+          if (!linha.contact_ig_id) {
+            throw new Error(`mensagem do tipo ${linha.kind} sem contact_ig_id`)
+          }
+          await enviarMensagem(
+            token,
+            igUserId,
+            { tipo: 'id', igsid: linha.contact_ig_id },
+            linha.payload
+          )
+        }
 
-      if (linha.contact_id) await registrarEnvioMeu(linha.contact_id)
-    },
-  })
+        if (linha.contact_id) await registrarEnvioMeu(linha.contact_id)
+      },
+    })
 
-  return NextResponse.json(resumo)
+    return NextResponse.json(resumo)
+  } finally {
+    await destravarDrenagem()
+  }
 }

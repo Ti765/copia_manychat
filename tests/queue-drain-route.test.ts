@@ -14,6 +14,9 @@ vi.mock('@/lib/queue', async () => {
     marcarPulada: vi.fn(),
     marcarFalha: vi.fn(),
     reagendarTentativa: vi.fn(),
+    reagendarPorTeto: vi.fn(),
+    tentarTravarDrenagem: vi.fn(async () => true),
+    destravarDrenagem: vi.fn(async () => {}),
   }
 })
 

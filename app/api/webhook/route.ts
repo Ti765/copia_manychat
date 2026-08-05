@@ -49,12 +49,17 @@ export async function POST(request: Request) {
     return NextResponse.json({ erro: 'assinatura inválida' }, { status: 401 })
   }
 
-  // Sempre 200 daqui para frente: a Meta reduz a entrega de endpoints que
-  // devolvem erro, e um payload estranho não pode ter esse custo.
+  // Payload estranho (JSON malformado, campo faltando) não pode custar
+  // reputação de entrega — a Meta reduz o envio para endpoints que
+  // respondem erro com frequência. Falha de INFRAESTRUTURA NOSSA é
+  // diferente: se o evento não foi processado de verdade (status continua
+  // 'recebido' em vez de 'processado' — ver processar()), devolver 500
+  // aqui é o que faz a Meta reentregar sozinha, com backoff.
   try {
     await processar(corpoCru)
   } catch (erro) {
     console.error('[webhook] falha ao processar:', (erro as Error).message)
+    return NextResponse.json({ erro: 'falha ao processar, tente novamente' }, { status: 500 })
   }
 
   return NextResponse.json({ recebido: true })
@@ -67,25 +72,35 @@ async function processar(corpoCru: string): Promise<void> {
   const eventos = extrairEventos(JSON.parse(corpoCru), config.ig_user_id)
   if (eventos.length === 0) return
 
+  // order('created_at') torna o desempate de escolherMatch (lib/matching.ts)
+  // determinístico: sem ORDER BY o Postgres não garante a ordem das linhas
+  // devolvidas, e duas automações com peso/tamanho de keyword EMPATADOS
+  // poderiam trocar de vencedora entre uma execução e outra sem nenhuma
+  // mudança de código — a mais antiga sempre vence o empate agora.
   const { data, error: erroAutomacoes } = await supabaseAdmin()
     .from('automations')
     .select('*')
     .eq('is_active', true)
+    .order('created_at')
 
   // Sem isso, um soluço de conexão faz automacoes virar [], todo evento do
   // lote é roteado para "ignore", a linha em events já foi inserida com
-  // sucesso mais abaixo, e o endpoint devolve 200 — a Meta nunca reentrega
-  // um evento que na prática nunca foi analisado de verdade.
+  // sucesso mais abaixo, e o endpoint devolvia 200 — a Meta nunca
+  // reentregava um evento que na prática nunca foi analisado de verdade.
   if (erroAutomacoes) {
     throw new Error(`Falha ao buscar automações ativas: ${erroAutomacoes.message}`)
   }
 
   const automacoes = (data ?? []).map(paraAutomacaoRoteador)
   let algoEnfileirado = false
+  let falhaDeInfra = false
 
   for (const evento of eventos) {
-    // Trava contra reentrega: se o external_id já existe, este evento já
-    // foi processado e não pode gerar envio de novo.
+    // Trava contra reentrega: se o external_id já existe, confere o
+    // status. 'processado' é duplicata de verdade — ignora. 'recebido' é
+    // uma tentativa anterior que não terminou (ex: o processo morreu no
+    // meio) — processa de novo, é exatamente o que a reentrega da Meta
+    // deveria conseguir fazer.
     const { error: erroEvento } = await supabaseAdmin().from('events').insert({
       external_id: evento.externalId,
       type: evento.tipo,
@@ -94,12 +109,22 @@ async function processar(corpoCru: string): Promise<void> {
     })
 
     if (erroEvento) {
-      // 23505 = já existe: evento duplicado, ignora silenciosamente.
-      // Qualquer outro código é falha real — não pode ser confundido com
-      // duplicata, senão um erro de conexão apaga o evento em silêncio.
-      if (erroEvento.code === '23505') continue
-      console.error('[webhook] falha ao gravar evento:', erroEvento.message)
-      continue
+      if (erroEvento.code === '23505') {
+        const { data: existente } = await supabaseAdmin()
+          .from('events')
+          .select('id')
+          .eq('external_id', evento.externalId)
+          .eq('status', 'processado')
+          .maybeSingle()
+
+        if (existente) continue
+        // status ainda 'recebido': cai para tratarEvento abaixo, sem inserir
+        // linha nova — reaproveita a que já existe.
+      } else {
+        console.error('[webhook] falha ao gravar evento:', erroEvento.message)
+        falhaDeInfra = true
+        continue
+      }
     }
 
     // Um evento com defeito não pode derrubar os outros do mesmo lote: a
@@ -111,11 +136,16 @@ async function processar(corpoCru: string): Promise<void> {
       algoEnfileirado = algoEnfileirado || enfileirou
     } catch (erro) {
       console.error('[webhook] falha ao tratar evento:', (erro as Error).message)
+      falhaDeInfra = true
+      // NÃO marca como processado — status continua 'recebido', então uma
+      // reentrega da Meta (ou uma futura tentativa) vai tentar de novo.
     }
   }
 
   // Dispara a drenagem já, para o envio parecer instantâneo. A trava
-  // atômica da fila garante que rodar junto com o cron não envia em dobro.
+  // atômica da fila garante que rodar junto com o cron não envia em
+  // dobro, e a trava de execução única (drain lock) garante que múltiplas
+  // drenagens disparadas por uma rajada de eventos não rodem em paralelo.
   if (algoEnfileirado) {
     after(async () => {
       await fetch(`${getEnv().APP_URL}/api/queue/drain`, {
@@ -123,6 +153,10 @@ async function processar(corpoCru: string): Promise<void> {
         headers: { authorization: `Bearer ${getEnv().CRON_SECRET}` },
       }).catch(() => {})
     })
+  }
+
+  if (falhaDeInfra) {
+    throw new Error('Falha ao processar um ou mais eventos do lote — ver logs.')
   }
 }
 
@@ -172,15 +206,16 @@ async function tratarEvento(
           contact: paraEstadoRoteador(contatoExistente),
         })
 
-  await supabaseAdmin()
-    .from('events')
-    .update({
-      handled_by: resultado.action === 'enqueue' ? resultado.automationId : null,
-      decision: resultado.action === 'enqueue' ? 'enfileirado' : resultado.reason,
-    })
-    .eq('external_id', evento.externalId)
-
-  if (resultado.action === 'ignore') return false
+  if (resultado.action === 'ignore') {
+    // Marca como processado AQUI: não há mais nenhum efeito colateral
+    // pendente para este evento, então é seguro dizer "terminado" — uma
+    // reentrega da Meta a partir daqui seria uma duplicata de verdade.
+    await supabaseAdmin()
+      .from('events')
+      .update({ handled_by: null, decision: resultado.reason, status: 'processado' })
+      .eq('external_id', evento.externalId)
+    return false
+  }
 
   const contato =
     contatoExistente ??
@@ -196,6 +231,21 @@ async function tratarEvento(
   await registrarAutomacaoUsada(contato.id, resultado.automationId)
 
   const criadas = await enfileirar(resultado.drafts, contato.id)
+
+  // Só marca 'processado' DEPOIS que enfileirar termina: se qualquer coisa
+  // acima (registrarAutomacaoUsada, enfileirar) lançar, o catch em
+  // processar() pega, o status fica 'recebido', e uma reentrega tenta de
+  // novo em vez de achar isto marcado como terminado sem ter enfileirado
+  // nada.
+  await supabaseAdmin()
+    .from('events')
+    .update({
+      handled_by: resultado.automationId,
+      decision: 'enfileirado',
+      status: 'processado',
+    })
+    .eq('external_id', evento.externalId)
+
   return criadas > 0
 }
 

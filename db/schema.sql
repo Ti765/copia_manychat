@@ -165,6 +165,15 @@ create index if not exists queue_enviadas_recentes_idx
   on queue (sent_at)
   where status = 'sent';
 
+-- Endurece a TRAVA 2: o roteador sempre preenche automation_id e
+-- contact_ig_id para private_reply (vem de comentário, que sempre tem
+-- from.id, e a automação sempre tem id), mas o schema não obrigava isso —
+-- sem a invariante, um NULL em qualquer um dos dois faz o índice único
+-- acima não colidir (Postgres nunca considera dois NULL iguais).
+alter table queue drop constraint if exists queue_private_reply_precisa_automacao_e_contato;
+alter table queue add constraint queue_private_reply_precisa_automacao_e_contato
+  check (kind <> 'private_reply' or (automation_id is not null and contact_ig_id is not null));
+
 -- ============================================================
 -- EVENTS
 -- ============================================================
@@ -175,9 +184,16 @@ create table if not exists events (
   contact_ig_id  text,
   handled_by     text,
   decision       text,
+  status         text not null default 'recebido'
+                   check (status in ('recebido', 'processado')),
   raw            jsonb not null,
   created_at     timestamptz not null default now()
 );
+
+-- Migration idempotente para bancos onde a tabela já existia sem a coluna.
+alter table events add column if not exists status text not null default 'recebido';
+alter table events drop constraint if exists events_status_check;
+alter table events add constraint events_status_check check (status in ('recebido', 'processado'));
 
 create index if not exists events_recentes_idx on events (created_at desc);
 
@@ -271,7 +287,7 @@ as $$
       where status = 'pending'
         and (scheduled_for is null or scheduled_for <= now())
       order by created_at
-      limit p_limit
+      limit least(greatest(coalesce(p_limit, 10), 1), 100)
       for update skip locked
    )
   returning *;
@@ -293,6 +309,35 @@ as $$
     returning 1
   )
   select coalesce(count(*), 0)::integer from resgatadas;
+$$;
+
+alter table config add column if not exists drain_locked_at timestamptz;
+
+-- ============================================================
+-- TRAVA 7: execução única da drenagem
+-- O webhook dispara drenagem a cada evento enfileirado, além do cron de
+-- minuto — sem isto, um post viral gera dezenas de drenagens concorrentes
+-- que juntas furam o ritmo de ~2/s e o teto de 200/h (cada uma lê o teto
+-- sozinha, sem saber das outras). p_stale_after_seconds destrava sozinho
+-- se uma execução morrer sem liberar (a Vercel corta em 10s).
+-- ============================================================
+create or replace function try_lock_drain(p_stale_after_seconds integer)
+returns boolean
+language sql
+as $$
+  update config
+     set drain_locked_at = now()
+   where id = true
+     and (drain_locked_at is null
+          or drain_locked_at < now() - make_interval(secs => p_stale_after_seconds))
+  returning true;
+$$;
+
+create or replace function unlock_drain()
+returns void
+language sql
+as $$
+  update config set drain_locked_at = null where id = true;
 $$;
 
 -- ============================================================

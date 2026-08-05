@@ -29,6 +29,7 @@ function deps(over: Partial<DependenciasWorker> = {}): DependenciasWorker {
     marcarPulada: vi.fn(async () => {}),
     marcarFalha: vi.fn(async () => {}),
     reagendarTentativa: vi.fn(async () => {}),
+    reagendarPorTeto: vi.fn(async () => {}),
     dmsNaUltimaHora: vi.fn(async () => 0),
     resgatarTravadas: vi.fn(async () => 0),
     esperar: vi.fn(async () => {}),
@@ -166,13 +167,14 @@ describe('drenar — teto de 200 DMs por hora', () => {
     expect(r.enviadas).toBe(1)
   })
 
-  it('linha nao enviada por teto volta para pending, nao fica travada', async () => {
+  it('linha nao enviada por teto volta para pending, nao fica travada, sem gastar tentativa', async () => {
     const d = deps({
-      travarLote: vi.fn(async () => [linha()]),
+      travarLote: vi.fn(async () => [linha({ attempts: 2 })]),
       dmsNaUltimaHora: vi.fn(async () => 200),
     })
     await drenar(d)
-    expect(d.reagendarTentativa).toHaveBeenCalled()
+    expect(d.reagendarPorTeto).toHaveBeenCalledWith('q-1', 2)
+    expect(d.reagendarTentativa).not.toHaveBeenCalled()
   })
 
   it('linha que nao conta no teto ainda sai depois de uma que foi bloqueada', async () => {
@@ -188,5 +190,48 @@ describe('drenar — teto de 200 DMs por hora', () => {
     expect(r.reagendadas).toBe(1)
     expect(d.enviar).toHaveBeenCalledTimes(1)
     expect(d.enviar).toHaveBeenCalledWith(expect.objectContaining({ id: 'b' }))
+  })
+
+  it('private_reply conta no teto, mesmo tendo prazo proprio de 7 dias', async () => {
+    const d = deps({
+      travarLote: vi.fn(async () => [
+        linha({ kind: 'private_reply', comment_id: 'c-1', requires_open_window: false }),
+      ]),
+      dmsNaUltimaHora: vi.fn(async () => 200),
+    })
+    const r = await drenar(d)
+    expect(r.travadoPorTeto).toBe(true)
+    expect(d.enviar).not.toHaveBeenCalled()
+  })
+})
+
+describe('drenar — falha isolada nao derruba o lote', () => {
+  it('erro ao checar permissao de envio reagenda so aquela linha, as outras continuam', async () => {
+    const d = deps({
+      travarLote: vi.fn(async () => [linha({ id: 'a' }), linha({ id: 'b' })]),
+      podeEnviarLinha: vi.fn(async (l: LinhaFila) => {
+        if (l.id === 'a') throw new Error('banco fora do ar')
+        return { ok: true as const }
+      }),
+    })
+    const r = await drenar(d)
+    expect(r.reagendadas).toBe(1)
+    expect(r.enviadas).toBe(1)
+    expect(d.reagendarTentativa).toHaveBeenCalledWith('a', 'banco fora do ar', 1)
+  })
+
+  it('falha ao MARCAR como enviada nao reagenda nem falha a linha (mensagem ja foi enviada de verdade)', async () => {
+    const d = deps({
+      travarLote: vi.fn(async () => [linha()]),
+      marcarEnviada: vi.fn(async () => {
+        throw new Error('timeout no banco')
+      }),
+    })
+    const r = await drenar(d)
+    expect(r.enviadas).toBe(1)
+    expect(r.falhas).toBe(0)
+    expect(r.reagendadas).toBe(0)
+    expect(d.marcarFalha).not.toHaveBeenCalled()
+    expect(d.reagendarTentativa).not.toHaveBeenCalled()
   })
 })
