@@ -3483,7 +3483,7 @@ O corpo do commit deve registrar: são três regras separadas e não uma com exc
 **Interfaces:**
 - Consumes: `supabaseAdmin()` (Task 2), `buscarUsername` (Task 9)
 - Produces de `lib/config.ts`:
-  - `interface ConfigApp { ig_user_id: string | null; ig_username: string | null; ig_name: string | null; profile_picture_url: string | null; access_token: string | null; token_expires_at: string | null; token_last_refresh_at: string | null; token_last_error: string | null; backfill_state: unknown }`
+  - `interface ConfigApp { ig_user_id: string | null; ig_username: string | null; ig_name: string | null; profile_picture_url: string | null; access_token: string | null; token_expires_at: string | null; token_last_refresh_at: string | null; token_last_error: string | null; backfill_state: unknown; created_at: string }`
   - `lerConfig(): Promise<ConfigApp>`
   - `gravarConfig(campos: Partial<ConfigApp> & Record<string, unknown>): Promise<void>`
   - `diasParaVencer(tokenExpiresAt: string | null, agora: Date): number | null`
@@ -3577,6 +3577,7 @@ export interface ConfigApp {
   token_last_refresh_at: string | null
   token_last_error: string | null
   backfill_state: unknown
+  created_at: string
 }
 
 export async function lerConfig(): Promise<ConfigApp> {
@@ -5592,7 +5593,7 @@ O corpo do commit deve registrar: no Next 16 o arquivo é `proxy.ts` e não `mid
 - Test: `tests/token-refresh.test.ts`
 
 **Interfaces:**
-- Consumes: `renovarToken` (Task 9), `lerConfig`/`gravarConfig` (Task 11), `resgatarTravadas` (Task 10)
+- Consumes: `renovarToken` (Task 9), `lerConfig`/`gravarConfig` (Task 11, `ConfigApp` inclui `created_at: string`), `resgatarTravadas` (Task 10)
 - Produces de `lib/token.ts`:
   - `podeRenovar(tokenLastRefreshAt: string | null, criadoEm: string | null, agora: Date): boolean`
   - `precisaAvisar(tokenExpiresAt: string | null, tokenLastError: string | null, agora: Date): boolean`
@@ -5735,7 +5736,10 @@ export async function POST(request: Request) {
 
   const agora = new Date()
 
-  if (!podeRenovar(config.token_last_refresh_at, config.token_expires_at, agora)) {
+  // O fallback é a data de criação da LINHA de config (sempre existe desde
+  // a migration), não token_expires_at — esse é o vencimento do token, um
+  // instante no FUTURO, então usá-lo aqui inverteria a checagem.
+  if (!podeRenovar(config.token_last_refresh_at, config.created_at, agora)) {
     return NextResponse.json({ pulado: 'token tem menos de 24h de vida' })
   }
 

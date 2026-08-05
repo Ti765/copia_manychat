@@ -10,6 +10,7 @@ export interface ConfigApp {
   token_last_refresh_at: string | null
   token_last_error: string | null
   backfill_state: unknown
+  created_at: string
 }
 
 export async function lerConfig(): Promise<ConfigApp> {
