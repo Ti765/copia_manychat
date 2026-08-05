@@ -18,7 +18,12 @@ export async function GET(request: Request) {
 
   const jar = await cookies()
   const stateEsperado = jar.get(COOKIE_STATE)?.value
-  jar.delete(COOKIE_STATE)
+  // O cookie foi gravado com path '/api/oauth' (Step 5) — o delete precisa
+  // repetir o mesmo path, senão o Set-Cookie de expiração sai com path '/'
+  // (comportamento padrão do Next) e não bate com o cookie original: o
+  // navegador mantém as duas versões e o state continua reutilizável até
+  // o maxAge expirar, quebrando a garantia de uso único.
+  jar.delete({ name: COOKIE_STATE, path: '/api/oauth' })
 
   const erroDoInstagram = params.get('error_description') ?? params.get('error')
   if (erroDoInstagram) {
