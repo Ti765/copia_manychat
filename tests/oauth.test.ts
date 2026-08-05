@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { SCOPES, urlDeAutorizacao, redirectUriDe, expiraEm } from '@/lib/oauth'
+import { SCOPES, gerarState, urlDeAutorizacao, redirectUriDe, expiraEm } from '@/lib/oauth'
 
 describe('redirectUriDe', () => {
   it('monta o caminho do callback', () => {
@@ -9,8 +9,19 @@ describe('redirectUriDe', () => {
   })
 })
 
+describe('gerarState', () => {
+  it('gera strings aleatorias e nao vazias', () => {
+    const a = gerarState()
+    const b = gerarState()
+    expect(a).not.toBe(b)
+    expect(a.length).toBeGreaterThan(16)
+  })
+})
+
 describe('urlDeAutorizacao', () => {
-  const url = new URL(urlDeAutorizacao('123', 'https://app.vercel.app/api/oauth/callback'))
+  const url = new URL(
+    urlDeAutorizacao('123', 'https://app.vercel.app/api/oauth/callback', 'estado-abc')
+  )
 
   it('aponta para o host do Instagram, nao do Facebook', () => {
     expect(url.host).toBe('www.instagram.com')
@@ -32,6 +43,10 @@ describe('urlDeAutorizacao', () => {
 
   it('pede response_type code', () => {
     expect(url.searchParams.get('response_type')).toBe('code')
+  })
+
+  it('inclui o state recebido', () => {
+    expect(url.searchParams.get('state')).toBe('estado-abc')
   })
 })
 

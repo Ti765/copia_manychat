@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
+import { cookies } from 'next/headers'
 import { getEnv } from '@/lib/env'
-import { expiraEm, redirectUriDe } from '@/lib/oauth'
+import { COOKIE_STATE, expiraEm, redirectUriDe } from '@/lib/oauth'
 import {
   assinarWebhooks,
   buscarPerfil,
@@ -15,9 +16,21 @@ export async function GET(request: Request) {
   const env = getEnv()
   const params = new URL(request.url).searchParams
 
+  const jar = await cookies()
+  const stateEsperado = jar.get(COOKIE_STATE)?.value
+  jar.delete(COOKIE_STATE)
+
   const erroDoInstagram = params.get('error_description') ?? params.get('error')
   if (erroDoInstagram) {
     return paraPainelComErro(env.APP_URL, erroDoInstagram)
+  }
+
+  const stateRecebido = params.get('state')
+  if (!stateEsperado || stateRecebido !== stateEsperado) {
+    return paraPainelComErro(
+      env.APP_URL,
+      'Sessão de conexão expirada ou inválida. Tente conectar novamente.'
+    )
   }
 
   const code = params.get('code')

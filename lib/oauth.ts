@@ -1,8 +1,16 @@
+import { randomBytes } from 'node:crypto'
+
 export const SCOPES = [
   'instagram_business_basic',
   'instagram_business_manage_messages',
   'instagram_business_manage_comments',
 ]
+
+export const COOKIE_STATE = 'ig_oauth_state'
+
+export function gerarState(): string {
+  return randomBytes(16).toString('hex')
+}
 
 export function redirectUriDe(appUrl: string): string {
   return `${appUrl}/api/oauth/callback`
@@ -15,12 +23,13 @@ export function redirectUriDe(appUrl: string): string {
  * > Personalizar > "Configurar o login da empresa no Instagram" — não em
  * "Login do Facebook para Empresas", que é produto diferente.
  */
-export function urlDeAutorizacao(appId: string, redirectUri: string): string {
+export function urlDeAutorizacao(appId: string, redirectUri: string, state: string): string {
   const params = new URLSearchParams({
     client_id: appId,
     redirect_uri: redirectUri,
     response_type: 'code',
     scope: SCOPES.join(','),
+    state,
   })
 
   return `https://www.instagram.com/oauth/authorize?${params}`
