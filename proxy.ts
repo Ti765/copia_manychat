@@ -6,10 +6,18 @@ export function proxy(request: NextRequest) {
 
   if (ehRotaPublica(pathname)) return NextResponse.next()
 
-  const usuario = process.env.PANEL_USER ?? ''
-  const senha = process.env.PANEL_PASSWORD ?? ''
+  const usuario = process.env.PANEL_USER
+  const senha = process.env.PANEL_PASSWORD
 
-  if (credencialValida(request.headers.get('authorization'), usuario, senha)) {
+  // Sem usuario/senha configurados, credencialValida('', '') aceitaria um
+  // header Basic cujo payload decodifica para ":" (usuario e senha vazios)
+  // — o painel ficaria aberto para qualquer um que soubesse mandar esse
+  // header. Falha fechado: env ausente é acesso negado, nunca liberado.
+  if (
+    usuario &&
+    senha &&
+    credencialValida(request.headers.get('authorization'), usuario, senha)
+  ) {
     return NextResponse.next()
   }
 

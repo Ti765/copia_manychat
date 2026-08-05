@@ -40,7 +40,13 @@ export function credencialValida(
   const recebidoUsuario = decodificado.slice(0, separador)
   const recebidaSenha = decodificado.slice(separador + 1)
 
-  return comparaSeguro(recebidoUsuario, usuario) && comparaSeguro(recebidaSenha, senha)
+  // As duas comparações rodam sempre, mesmo quando o usuário já está
+  // errado — combinar com && direto no retorno faria o tempo de resposta
+  // vazar se o usuário informado bateu antes mesmo de olhar a senha.
+  const usuarioOk = comparaSeguro(recebidoUsuario, usuario)
+  const senhaOk = comparaSeguro(recebidaSenha, senha)
+
+  return usuarioOk && senhaOk
 }
 
 /**

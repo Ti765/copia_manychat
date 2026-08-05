@@ -5430,7 +5430,13 @@ export function credencialValida(
   const recebidoUsuario = decodificado.slice(0, separador)
   const recebidaSenha = decodificado.slice(separador + 1)
 
-  return comparaSeguro(recebidoUsuario, usuario) && comparaSeguro(recebidaSenha, senha)
+  // As duas comparações rodam sempre, mesmo quando o usuário já está
+  // errado — combinar com && direto no retorno faria o tempo de resposta
+  // vazar se o usuário informado bateu antes mesmo de olhar a senha.
+  const usuarioOk = comparaSeguro(recebidoUsuario, usuario)
+  const senhaOk = comparaSeguro(recebidaSenha, senha)
+
+  return usuarioOk && senhaOk
 }
 
 /**
@@ -5467,10 +5473,18 @@ export function proxy(request: NextRequest) {
 
   if (ehRotaPublica(pathname)) return NextResponse.next()
 
-  const usuario = process.env.PANEL_USER ?? ''
-  const senha = process.env.PANEL_PASSWORD ?? ''
+  const usuario = process.env.PANEL_USER
+  const senha = process.env.PANEL_PASSWORD
 
-  if (credencialValida(request.headers.get('authorization'), usuario, senha)) {
+  // Sem usuario/senha configurados, credencialValida('', '') aceitaria um
+  // header Basic cujo payload decodifica para ":" (usuario e senha vazios)
+  // — o painel ficaria aberto para qualquer um que soubesse mandar esse
+  // header. Falha fechado: env ausente é acesso negado, nunca liberado.
+  if (
+    usuario &&
+    senha &&
+    credencialValida(request.headers.get('authorization'), usuario, senha)
+  ) {
     return NextResponse.next()
   }
 
@@ -5486,6 +5500,64 @@ export const config = {
   matcher: ['/((?!_next/static|_next/image|favicon.ico).*)'],
 }
 ```
+
+- [ ] **Step 5.1: Testar que env ausente falha fechado**
+
+Criar `tests/proxy.test.ts` — cobre o caminho que `tests/basic-auth.test.ts`
+não alcança: o wiring de `process.env` dentro do próprio `proxy.ts`.
+
+```typescript
+import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { NextRequest } from 'next/server'
+import { proxy } from '@/proxy'
+
+const ORIGINAL_ENV = process.env
+
+afterEach(() => {
+  process.env = ORIGINAL_ENV
+})
+
+function requisicao(pathname: string, headers: Record<string, string> = {}) {
+  return new NextRequest(`http://localhost:3000${pathname}`, { headers })
+}
+
+describe('proxy — PANEL_USER/PANEL_PASSWORD ausentes falha fechado', () => {
+  beforeEach(() => {
+    process.env = { ...ORIGINAL_ENV, PANEL_USER: '', PANEL_PASSWORD: '' }
+  })
+
+  it('nao aceita usuario e senha vazios mesmo com header Basic ":"', () => {
+    const header = 'Basic ' + Buffer.from(':').toString('base64')
+    const r = proxy(requisicao('/', { authorization: header }))
+    expect(r.status).toBe(401)
+  })
+
+  it('rota publica continua liberada mesmo sem env configurado', () => {
+    const r = proxy(requisicao('/api/webhook'))
+    expect(r.status).not.toBe(401)
+  })
+})
+
+describe('proxy — credencial correta com env configurado', () => {
+  beforeEach(() => {
+    process.env = { ...ORIGINAL_ENV, PANEL_USER: 'dono', PANEL_PASSWORD: 'senha123' }
+  })
+
+  it('libera com a senha certa', () => {
+    const header = 'Basic ' + Buffer.from('dono:senha123').toString('base64')
+    const r = proxy(requisicao('/', { authorization: header }))
+    expect(r.status).not.toBe(401)
+  })
+
+  it('bloqueia sem header', () => {
+    const r = proxy(requisicao('/'))
+    expect(r.status).toBe(401)
+  })
+})
+```
+
+Run: `npm test tests/proxy.test.ts`
+Expected: PASS — 4 testes
 
 - [ ] **Step 6: Verificar na prática**
 
@@ -5505,11 +5577,11 @@ Expected: `401` no painel sem senha, `200` com senha, `403` no webhook (passou a
 - [ ] **Step 7: Commit**
 
 ```bash
-git add proxy.ts lib/basic-auth.ts tests/basic-auth.test.ts
+git add proxy.ts lib/basic-auth.ts tests/basic-auth.test.ts tests/proxy.test.ts
 git commit -m "Adiciona Basic Auth no painel com lista de excecoes"
 ```
 
-O corpo do commit deve registrar: no Next 16 o arquivo é `proxy.ts` e não `middleware.ts`; a lista de exceções cobre webhook, drenagem, crons, callback do OAuth e as duas páginas públicas exigidas pela Meta — bloquear qualquer uma delas faz o app parecer morto sem nenhum sinal de erro; a comparação é em tempo constante e implementada sem o módulo `crypto` porque o proxy roda em runtime restrito; o teste garante que rota parecida (`/privacidade-falsa`) não é liberada por engano.
+O corpo do commit deve registrar: no Next 16 o arquivo é `proxy.ts` e não `middleware.ts`; a lista de exceções cobre webhook, drenagem, crons, callback do OAuth e as duas páginas públicas exigidas pela Meta — bloquear qualquer uma delas faz o app parecer morto sem nenhum sinal de erro; a comparação é em tempo constante e implementada sem o módulo `crypto` porque o proxy roda em runtime restrito; o teste garante que rota parecida (`/privacidade-falsa`) não é liberada por engano; usuário e senha são comparados sem short-circuit para não vazar por timing qual dos dois errou primeiro; env ausente falha fechado em vez de aceitar credencial vazia.
 
 ---
 
