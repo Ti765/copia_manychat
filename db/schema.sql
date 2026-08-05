@@ -276,6 +276,7 @@ create table if not exists lead_qualification_answers (
 create or replace function claim_queue_batch(p_limit integer)
 returns setof queue
 language sql
+set search_path = public, pg_temp
 as $$
   update queue
      set status = 'sending',
@@ -299,6 +300,7 @@ $$;
 create or replace function reclaim_stale_queue()
 returns integer
 language sql
+set search_path = public, pg_temp
 as $$
   with resgatadas as (
     update queue
@@ -319,6 +321,7 @@ $$;
 create or replace function verificar_funcao_existe(p_nome text)
 returns boolean
 language sql
+set search_path = public, pg_temp
 as $$
   select exists (select 1 from pg_proc where proname = p_nome);
 $$;
@@ -336,6 +339,7 @@ alter table config add column if not exists drain_locked_at timestamptz;
 create or replace function try_lock_drain(p_stale_after_seconds integer)
 returns boolean
 language sql
+set search_path = public, pg_temp
 as $$
   update config
      set drain_locked_at = now()
@@ -348,6 +352,7 @@ $$;
 create or replace function unlock_drain()
 returns void
 language sql
+set search_path = public, pg_temp
 as $$
   update config set drain_locked_at = null where id = true;
 $$;
