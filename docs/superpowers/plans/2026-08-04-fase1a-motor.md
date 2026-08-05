@@ -4877,7 +4877,9 @@ O corpo do commit deve registrar: valida o HMAC contra o corpo cru antes de qual
 - Consumes: `getEnv()` (Task 2), `trocarCodigoPorTokenCurto`/`trocarPorTokenLongo`/`buscarPerfil`/`assinarWebhooks` (Task 9), `gravarConfig` (Task 11)
 - Produces de `lib/oauth.ts`:
   - `SCOPES: string[]`
-  - `urlDeAutorizacao(appId: string, redirectUri: string): string`
+  - `COOKIE_STATE: string` — nome do cookie que guarda o `state` do OAuth
+  - `gerarState(): string` — token aleatório para proteção CSRF do fluxo OAuth
+  - `urlDeAutorizacao(appId: string, redirectUri: string, state: string): string`
   - `redirectUriDe(appUrl: string): string`
   - `expiraEm(segundos: number, agora: Date): string` — ISO da data de expiração
 
@@ -4887,7 +4889,7 @@ Criar `tests/oauth.test.ts`:
 
 ```typescript
 import { describe, it, expect } from 'vitest'
-import { SCOPES, urlDeAutorizacao, redirectUriDe, expiraEm } from '@/lib/oauth'
+import { SCOPES, gerarState, urlDeAutorizacao, redirectUriDe, expiraEm } from '@/lib/oauth'
 
 describe('redirectUriDe', () => {
   it('monta o caminho do callback', () => {
@@ -4897,8 +4899,19 @@ describe('redirectUriDe', () => {
   })
 })
 
+describe('gerarState', () => {
+  it('gera strings aleatorias e nao vazias', () => {
+    const a = gerarState()
+    const b = gerarState()
+    expect(a).not.toBe(b)
+    expect(a.length).toBeGreaterThan(16)
+  })
+})
+
 describe('urlDeAutorizacao', () => {
-  const url = new URL(urlDeAutorizacao('123', 'https://app.vercel.app/api/oauth/callback'))
+  const url = new URL(
+    urlDeAutorizacao('123', 'https://app.vercel.app/api/oauth/callback', 'estado-abc')
+  )
 
   it('aponta para o host do Instagram, nao do Facebook', () => {
     expect(url.host).toBe('www.instagram.com')
@@ -4920,6 +4933,10 @@ describe('urlDeAutorizacao', () => {
 
   it('pede response_type code', () => {
     expect(url.searchParams.get('response_type')).toBe('code')
+  })
+
+  it('inclui o state recebido', () => {
+    expect(url.searchParams.get('state')).toBe('estado-abc')
   })
 })
 
@@ -4976,33 +4993,101 @@ export function expiraEm(segundos: number, agora: Date): string {
 - [ ] **Step 4: Rodar o teste e confirmar que passa**
 
 Run: `npm test tests/oauth.test.ts`
-Expected: PASS — 6 testes
+Expected: PASS — 7 testes
+
+- [ ] **Step 4.1: Adicionar `gerarState` e o `state` na URL de autorização**
+
+Sem `state`, o callback aceita qualquer `code` de qualquer origem — um
+terceiro pode chamar `/api/oauth/callback` com um `code` da própria conta
+dele e sobrescrever a linha de `config` (token, `ig_user_id`, perfil),
+sequestrando a conexão do app. `state` é um valor aleatório de uso único
+que o app gera, guarda num cookie ao iniciar o login, e confere de volta
+no callback.
+
+Editar `lib/oauth.ts` — adicionar o import de `randomBytes`, a constante
+`COOKIE_STATE`, a função `gerarState`, e o parâmetro `state` em
+`urlDeAutorizacao`:
+
+```typescript
+import { randomBytes } from 'node:crypto'
+
+export const COOKIE_STATE = 'ig_oauth_state'
+
+export function gerarState(): string {
+  return randomBytes(16).toString('hex')
+}
+
+export function redirectUriDe(appUrl: string): string {
+  return `${appUrl}/api/oauth/callback`
+}
+
+/**
+ * Autorização vai para www.instagram.com, não para o Facebook.
+ * O client_id é o ID do app do INSTAGRAM (não o do app do Facebook), e o
+ * redirect URI precisa estar cadastrado em Casos de uso > API do Instagram
+ * > Personalizar > "Configurar o login da empresa no Instagram" — não em
+ * "Login do Facebook para Empresas", que é produto diferente.
+ */
+export function urlDeAutorizacao(appId: string, redirectUri: string, state: string): string {
+  const params = new URLSearchParams({
+    client_id: appId,
+    redirect_uri: redirectUri,
+    response_type: 'code',
+    scope: SCOPES.join(','),
+    state,
+  })
+
+  return `https://www.instagram.com/oauth/authorize?${params}`
+}
+```
+
+Run: `npm test tests/oauth.test.ts`
+Expected: PASS — 8 testes
 
 - [ ] **Step 5: Criar o endpoint que inicia o login**
 
-Criar `app/api/oauth/iniciar/route.ts`:
+Criar `app/api/oauth/iniciar/route.ts`. Gera o `state`, guarda num cookie
+`httpOnly` (o JS do navegador nunca precisa ler esse valor — só o próprio
+servidor, no callback) restrito ao caminho `/api/oauth`, e manda para o
+Instagram:
 
 ```typescript
+import { cookies } from 'next/headers'
 import { redirect } from 'next/navigation'
 import { getEnv } from '@/lib/env'
-import { redirectUriDe, urlDeAutorizacao } from '@/lib/oauth'
+import { COOKIE_STATE, gerarState, redirectUriDe, urlDeAutorizacao } from '@/lib/oauth'
 
 export const dynamic = 'force-dynamic'
 
 export async function GET() {
   const env = getEnv()
-  redirect(urlDeAutorizacao(env.IG_APP_ID, redirectUriDe(env.APP_URL)))
+  const state = gerarState()
+
+  const jar = await cookies()
+  jar.set(COOKIE_STATE, state, {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'lax',
+    maxAge: 600,
+    path: '/api/oauth',
+  })
+
+  redirect(urlDeAutorizacao(env.IG_APP_ID, redirectUriDe(env.APP_URL), state))
 }
 ```
 
 - [ ] **Step 6: Criar o callback**
 
-Criar `app/api/oauth/callback/route.ts`:
+Criar `app/api/oauth/callback/route.ts`. O `state` é conferido logo após o
+erro do provedor (uma negação do próprio usuário não é um ataque — nada de
+sensível acontece até a troca do `code`) e antes de qualquer troca de
+token:
 
 ```typescript
 import { NextResponse } from 'next/server'
+import { cookies } from 'next/headers'
 import { getEnv } from '@/lib/env'
-import { expiraEm, redirectUriDe } from '@/lib/oauth'
+import { COOKIE_STATE, expiraEm, redirectUriDe } from '@/lib/oauth'
 import {
   assinarWebhooks,
   buscarPerfil,
@@ -5017,9 +5102,21 @@ export async function GET(request: Request) {
   const env = getEnv()
   const params = new URL(request.url).searchParams
 
+  const jar = await cookies()
+  const stateEsperado = jar.get(COOKIE_STATE)?.value
+  jar.delete(COOKIE_STATE)
+
   const erroDoInstagram = params.get('error_description') ?? params.get('error')
   if (erroDoInstagram) {
     return paraPainelComErro(env.APP_URL, erroDoInstagram)
+  }
+
+  const stateRecebido = params.get('state')
+  if (!stateEsperado || stateRecebido !== stateEsperado) {
+    return paraPainelComErro(
+      env.APP_URL,
+      'Sessão de conexão expirada ou inválida. Tente conectar novamente.'
+    )
   }
 
   const code = params.get('code')
@@ -5069,6 +5166,95 @@ function paraPainelComErro(appUrl: string, mensagem: string) {
 }
 ```
 
+- [ ] **Step 6.1: Testar a proteção de `state` no callback**
+
+Criar `tests/oauth-callback-route.test.ts` — cobre o caminho que os testes
+de `lib/oauth.ts` não alcançam: o wiring do cookie dentro do route handler.
+
+```typescript
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+
+const cookieStore = new Map<string, string>()
+
+vi.mock('next/headers', () => ({
+  cookies: vi.fn(async () => ({
+    get: (nome: string) => (cookieStore.has(nome) ? { value: cookieStore.get(nome) } : undefined),
+    set: (nome: string, valor: string) => cookieStore.set(nome, valor),
+    delete: (nome: string) => cookieStore.delete(nome),
+  })),
+}))
+
+vi.mock('@/lib/instagram', () => ({
+  trocarCodigoPorTokenCurto: vi.fn(),
+  trocarPorTokenLongo: vi.fn(),
+  buscarPerfil: vi.fn(),
+  assinarWebhooks: vi.fn(),
+}))
+
+vi.mock('@/lib/config', () => ({ gravarConfig: vi.fn() }))
+
+import { GET } from '@/app/api/oauth/callback/route'
+import { trocarCodigoPorTokenCurto } from '@/lib/instagram'
+import { COOKIE_STATE } from '@/lib/oauth'
+
+const ORIGINAL_ENV = process.env
+
+beforeEach(() => {
+  cookieStore.clear()
+  process.env = {
+    ...ORIGINAL_ENV,
+    SUPABASE_URL: 'https://exemplo.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'chave',
+    IG_APP_ID: 'app-id',
+    IG_APP_SECRET: 'app-secret',
+    WEBHOOK_VERIFY_TOKEN: 'verify',
+    CRON_SECRET: 'segredo',
+    PANEL_USER: 'user',
+    PANEL_PASSWORD: 'senha',
+    APP_URL: 'http://localhost:3000',
+  }
+  vi.mocked(trocarCodigoPorTokenCurto).mockReset()
+})
+
+function requisicao(query: string) {
+  return new Request(`http://localhost:3000/api/oauth/callback${query}`)
+}
+
+describe('GET /api/oauth/callback — protecao de state', () => {
+  it('rejeita quando nao ha cookie de state', async () => {
+    const r = await GET(requisicao('?code=abc&state=qualquer'))
+    expect(r.status).toBe(307)
+    expect(r.headers.get('location')).toContain('/?erro=')
+    expect(trocarCodigoPorTokenCurto).not.toHaveBeenCalled()
+  })
+
+  it('rejeita quando o state da URL nao bate com o cookie', async () => {
+    cookieStore.set(COOKIE_STATE, 'state-correto')
+    const r = await GET(requisicao('?code=abc&state=state-forjado'))
+    expect(r.status).toBe(307)
+    expect(r.headers.get('location')).toContain('/?erro=')
+    expect(trocarCodigoPorTokenCurto).not.toHaveBeenCalled()
+  })
+
+  it('segue a troca quando o state bate', async () => {
+    cookieStore.set(COOKIE_STATE, 'state-correto')
+    vi.mocked(trocarCodigoPorTokenCurto).mockRejectedValue(new Error('parar aqui'))
+    await GET(requisicao('?code=abc&state=state-correto'))
+    expect(trocarCodigoPorTokenCurto).toHaveBeenCalledTimes(1)
+  })
+
+  it('consome o cookie mesmo quando o state e valido (uso unico)', async () => {
+    cookieStore.set(COOKIE_STATE, 'state-correto')
+    vi.mocked(trocarCodigoPorTokenCurto).mockRejectedValue(new Error('parar aqui'))
+    await GET(requisicao('?code=abc&state=state-correto'))
+    expect(cookieStore.has(COOKIE_STATE)).toBe(false)
+  })
+})
+```
+
+Run: `npm test tests/oauth-callback-route.test.ts`
+Expected: PASS — 4 testes
+
 - [ ] **Step 7: Confirmar que compila**
 
 Run: `npx tsc --noEmit`
@@ -5077,11 +5263,11 @@ Expected: sem erros
 - [ ] **Step 8: Commit**
 
 ```bash
-git add lib/oauth.ts app/api/oauth tests/oauth.test.ts
-git commit -m "Adiciona login do Instagram com troca e assinatura de webhooks"
+git add lib/oauth.ts app/api/oauth tests/oauth.test.ts tests/oauth-callback-route.test.ts
+git commit -m "Adiciona login do Instagram com troca, assinatura de webhooks e protecao de state"
 ```
 
-O corpo do commit deve registrar: a autorização vai para `www.instagram.com` e o `client_id` é o do app do Instagram, não o do Facebook; o fluxo completo é código → token curto → token longo de 60 dias → perfil → gravar → assinar webhooks; assinar os webhooks no callback é o que faz os eventos começarem a chegar (sem isso o app fica conectado mas nunca recebe nada); qualquer falha volta para o painel com a mensagem em vez de mostrar tela de erro do Next.
+O corpo do commit deve registrar: a autorização vai para `www.instagram.com` e o `client_id` é o do app do Instagram, não o do Facebook; o fluxo completo é código → token curto → token longo de 60 dias → perfil → gravar → assinar webhooks; assinar os webhooks no callback é o que faz os eventos começarem a chegar (sem isso o app fica conectado mas nunca recebe nada); qualquer falha volta para o painel com a mensagem em vez de mostrar tela de erro do Next; `state` gerado em `/api/oauth/iniciar` e guardado em cookie httpOnly de uso único é a proteção contra um terceiro forjar o callback com o próprio `code` dele e sequestrar a conexão gravada em `config`.
 
 ---
 
