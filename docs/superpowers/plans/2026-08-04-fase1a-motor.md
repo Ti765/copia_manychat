@@ -329,7 +329,7 @@ Criar `lib/env.ts`:
 ```typescript
 import { z } from 'zod'
 
-const obrigatoria = z.string().min(1)
+const obrigatoria = z.string().trim().min(1)
 
 const schema = z.object({
   SUPABASE_URL: obrigatoria,
