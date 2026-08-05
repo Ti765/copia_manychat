@@ -336,4 +336,31 @@ describe('chamar — timeout', () => {
     expect(erro.permanente).toBe(false)
     expect(erro.message).toMatch(/[Tt]empo limite/)
   }, 15_000)
+
+  it('abort durante a leitura do corpo (apos os headers chegarem) tambem vira timeout', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((_url: string, init?: RequestInit) => {
+        // Simula uma resposta cujos headers chegam na hora, mas cujo
+        // corpo trava — é exatamente o caminho que clearTimeout no
+        // finally do fetch deixava desprotegido.
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            new Promise((_resolve, reject) => {
+              init?.signal?.addEventListener('abort', () => {
+                reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+              })
+            }),
+          text: async () => '',
+        } as unknown as Response)
+      })
+    )
+    const erro = await erroDe(
+      enviarMensagem('tok', '1', { tipo: 'id', igsid: '9' }, { type: 'text', text: 'oi' })
+    )
+    expect(erro.permanente).toBe(false)
+    expect(erro.message).toMatch(/[Tt]empo limite/)
+  }, 15_000)
 })

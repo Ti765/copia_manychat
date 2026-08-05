@@ -45,6 +45,7 @@ async function chamar(
   const timer = setTimeout(() => controlador.abort(), timeoutMs)
 
   let resposta: Response
+  let dados: { error?: { message?: string; code?: number } } | null
   try {
     resposta = await fetch(url, {
       ...resto,
@@ -52,6 +53,17 @@ async function chamar(
       body: corpo ? JSON.stringify(corpo) : undefined,
       signal: controlador.signal,
     })
+    // O timer precisa continuar armado até o corpo terminar de ser lido:
+    // o fetch resolve assim que os headers chegam, e uma resposta que
+    // trava no meio do corpo consumiria o orçamento de execução inteiro
+    // se o abort só cobrisse a conexão inicial.
+    dados = (await resposta.json().catch((e) => {
+      // Abort no meio da leitura do corpo precisa continuar sendo
+      // AbortError para o catch de fora — se não relançar aqui, o
+      // timeout de verdade seria mascarado como "corpo não é JSON".
+      if (e instanceof Error && e.name === 'AbortError') throw e
+      return null
+    })) as { error?: { message?: string; code?: number } } | null
   } catch (e) {
     // Abort por timeout tem seu próprio nome de erro — sem distinguir,
     // viraria uma mensagem de "falha de rede" genérica e enganosa.
@@ -66,10 +78,6 @@ async function chamar(
   } finally {
     clearTimeout(timer)
   }
-
-  const dados = (await resposta.json().catch(() => null)) as
-    | { error?: { message?: string; code?: number } }
-    | null
 
   if (!resposta.ok) {
     throw new ErroInstagram(
