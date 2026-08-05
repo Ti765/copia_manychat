@@ -166,6 +166,14 @@ describe('POST /api/webhook — assinatura', () => {
   })
 })
 
+describe('POST /api/webhook — JSON malformado nao vira 500', () => {
+  it('corpo que nao e JSON valido responde 200, nunca reentregavel em loop', async () => {
+    const r = await POST(requisicao('isto nao e json'))
+    expect(r.status).toBe(200)
+    expect(extrairEventos).not.toHaveBeenCalled()
+  })
+})
+
 describe('POST /api/webhook — falha de infraestrutura vira 500', () => {
   it('erro ao buscar automacoes responde 500 e nao grava evento', async () => {
     vi.mocked(extrairEventos).mockReturnValue([evento('ev-1')])

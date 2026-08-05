@@ -49,14 +49,23 @@ export async function POST(request: Request) {
     return NextResponse.json({ erro: 'assinatura inválida' }, { status: 401 })
   }
 
-  // Payload estranho (JSON malformado, campo faltando) não pode custar
-  // reputação de entrega — a Meta reduz o envio para endpoints que
-  // respondem erro com frequência. Falha de INFRAESTRUTURA NOSSA é
-  // diferente: se o evento não foi processado de verdade (status continua
-  // 'recebido' em vez de 'processado' — ver processar()), devolver 500
-  // aqui é o que faz a Meta reentregar sozinha, com backoff.
+  // JSON quebrado não é infraestrutura NOSSA — é a Meta (ou um terceiro)
+  // mandando algo malformado. Precisa ficar FORA do try que vira 500: se
+  // entrasse ali, a Meta reentregaria o mesmo payload quebrado pra sempre
+  // sem nenhuma chance de um dia dar certo.
+  let corpo: unknown
   try {
-    await processar(corpoCru)
+    corpo = JSON.parse(corpoCru)
+  } catch {
+    return NextResponse.json({ recebido: true })
+  }
+
+  // Falha de INFRAESTRUTURA NOSSA é diferente de payload estranho: se o
+  // evento não foi processado de verdade (status continua 'recebido' em
+  // vez de 'processado' — ver processar()), devolver 500 aqui é o que faz
+  // a Meta reentregar sozinha, com backoff.
+  try {
+    await processar(corpo)
   } catch (erro) {
     console.error('[webhook] falha ao processar:', (erro as Error).message)
     return NextResponse.json({ erro: 'falha ao processar, tente novamente' }, { status: 500 })
@@ -65,11 +74,11 @@ export async function POST(request: Request) {
   return NextResponse.json({ recebido: true })
 }
 
-async function processar(corpoCru: string): Promise<void> {
+async function processar(corpo: unknown): Promise<void> {
   const config = await lerConfig()
   if (!config.ig_user_id || !config.access_token) return
 
-  const eventos = extrairEventos(JSON.parse(corpoCru), config.ig_user_id)
+  const eventos = extrairEventos(corpo, config.ig_user_id)
   if (eventos.length === 0) return
 
   // order('created_at') torna o desempate de escolherMatch (lib/matching.ts)
@@ -110,12 +119,25 @@ async function processar(corpoCru: string): Promise<void> {
 
     if (erroEvento) {
       if (erroEvento.code === '23505') {
-        const { data: existente } = await supabaseAdmin()
+        const { data: existente, error: erroConsulta } = await supabaseAdmin()
           .from('events')
           .select('id')
           .eq('external_id', evento.externalId)
           .eq('status', 'processado')
           .maybeSingle()
+
+        // Sem saber se já foi processado de verdade, não dá pra decidir
+        // com segurança entre "ignora" e "processa de novo" — a direção
+        // errada aqui reenviaria uma DM pra uma pessoa real. Trata como
+        // falha de infra: a Meta reentrega e a checagem roda de novo.
+        if (erroConsulta) {
+          console.error(
+            '[webhook] falha ao checar status do evento duplicado:',
+            erroConsulta.message
+          )
+          falhaDeInfra = true
+          continue
+        }
 
         if (existente) continue
         // status ainda 'recebido': cai para tratarEvento abaixo, sem inserir
@@ -210,10 +232,15 @@ async function tratarEvento(
     // Marca como processado AQUI: não há mais nenhum efeito colateral
     // pendente para este evento, então é seguro dizer "terminado" — uma
     // reentrega da Meta a partir daqui seria uma duplicata de verdade.
-    await supabaseAdmin()
+    // O erro precisa propagar: se o UPDATE falhar, a linha fica 'recebido'
+    // com o trabalho já terminado, e SEM o throw ninguém saberia — o
+    // mecanismo inteiro de dedupe por status depende deste UPDATE ter
+    // sucesso ou o chamador saber que não teve.
+    const { error } = await supabaseAdmin()
       .from('events')
       .update({ handled_by: null, decision: resultado.reason, status: 'processado' })
       .eq('external_id', evento.externalId)
+    if (error) throw new Error(`Falha ao marcar evento como processado: ${error.message}`)
     return false
   }
 
@@ -236,8 +263,11 @@ async function tratarEvento(
   // acima (registrarAutomacaoUsada, enfileirar) lançar, o catch em
   // processar() pega, o status fica 'recebido', e uma reentrega tenta de
   // novo em vez de achar isto marcado como terminado sem ter enfileirado
-  // nada.
-  await supabaseAdmin()
+  // nada. Pela mesma razão, o erro deste UPDATE precisa propagar — senão
+  // o enfileiramento já aconteceu, mas nada registra que terminou, e o
+  // mecanismo de dedupe por status perde exatamente a garantia que existe
+  // pra dar.
+  const { error: erroFinal } = await supabaseAdmin()
     .from('events')
     .update({
       handled_by: resultado.automationId,
@@ -245,6 +275,7 @@ async function tratarEvento(
       status: 'processado',
     })
     .eq('external_id', evento.externalId)
+  if (erroFinal) throw new Error(`Falha ao marcar evento como processado: ${erroFinal.message}`)
 
   return criadas > 0
 }
