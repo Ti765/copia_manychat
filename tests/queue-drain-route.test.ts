@@ -21,6 +21,14 @@ vi.mock('@/lib/queue', async () => {
 })
 
 import { lerConfig, type ConfigApp } from '@/lib/config'
+import { buscarContato, registrarEnvioMeu } from '@/lib/contacts'
+import { enviarMensagem } from '@/lib/instagram'
+import {
+  travarLote,
+  marcarEnviada,
+  marcarFalha,
+  type LinhaFila,
+} from '@/lib/queue'
 import { POST } from '@/app/api/queue/drain/route'
 
 const ORIGINAL_ENV = process.env
@@ -65,5 +73,45 @@ describe('POST /api/queue/drain', () => {
     expect(r.status).toBe(200)
     const corpo = await r.json()
     expect(corpo).toMatchObject({ pulado: expect.any(String) })
+  })
+
+  it('falha ao registrar envio nao derruba a mensagem ja enviada para falha', async () => {
+    vi.mocked(lerConfig).mockResolvedValue({
+      access_token: 'token',
+      ig_user_id: 'ig-1',
+    } as ConfigApp)
+
+    const linha: LinhaFila = {
+      id: 'linha-1',
+      contact_id: 'ct-1',
+      contact_ig_id: '99',
+      automation_id: null,
+      kind: 'dm',
+      comment_id: null,
+      media_id: null,
+      comment_created_at: null,
+      payload: { text: 'oi' } as LinhaFila['payload'],
+      attempts: 0,
+      requires_open_window: false,
+    }
+
+    vi.mocked(travarLote).mockResolvedValueOnce([linha])
+    vi.mocked(buscarContato).mockResolvedValueOnce({
+      id: 'ct-1',
+      ig_user_id: '99',
+      username: null,
+      last_reply_at: new Date().toISOString(),
+      last_automation_id: null,
+      opted_out: false,
+      automation_paused: false,
+    })
+    vi.mocked(enviarMensagem).mockResolvedValueOnce(undefined as never)
+    vi.mocked(registrarEnvioMeu).mockRejectedValueOnce(new Error('falha ao registrar envio'))
+
+    const r = await POST(requisicao({ authorization: 'Bearer segredo-de-teste' }))
+    expect(r.status).toBe(200)
+
+    expect(marcarEnviada).toHaveBeenCalledWith('linha-1')
+    expect(marcarFalha).not.toHaveBeenCalled()
   })
 })

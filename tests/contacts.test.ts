@@ -33,6 +33,9 @@ import {
   buscarContato,
   completarUsernameFaltante,
   paraEstadoRoteador,
+  registrarAutomacaoUsada,
+  registrarEnvioMeu,
+  registrarRespostaDaPessoa,
   type ContatoRegistro,
 } from '@/lib/contacts'
 import { diasParaVencer } from '@/lib/config'
@@ -99,5 +102,22 @@ describe('completarUsernameFaltante — melhor esforco de verdade', () => {
   it('nao lanca quando o update falha, so loga', async () => {
     estado.erroUpdate = { message: 'timeout' }
     await expect(completarUsernameFaltante('ct-1', '99', 'tok')).resolves.toBeUndefined()
+  })
+})
+
+describe('registros de interacao — propagam erro de banco', () => {
+  it('registrarRespostaDaPessoa lanca quando o update falha', async () => {
+    estado.erroUpdate = { message: 'timeout' }
+    await expect(registrarRespostaDaPessoa('99')).rejects.toThrow(/timeout/)
+  })
+
+  it('registrarAutomacaoUsada lanca quando o update falha', async () => {
+    estado.erroUpdate = { message: 'timeout' }
+    await expect(registrarAutomacaoUsada('ct-1', 'auto-1')).rejects.toThrow(/timeout/)
+  })
+
+  it('registrarEnvioMeu lanca quando o update falha', async () => {
+    estado.erroUpdate = { message: 'timeout' }
+    await expect(registrarEnvioMeu('ct-1')).rejects.toThrow(/timeout/)
   })
 })

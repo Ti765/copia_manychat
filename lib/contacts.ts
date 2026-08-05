@@ -68,30 +68,36 @@ export async function garantirContato(
  * confundir com last_message_from_me_at, que serve ao follow-up.
  */
 export async function registrarRespostaDaPessoa(igUserId: string): Promise<void> {
-  await supabaseAdmin()
+  const { error } = await supabaseAdmin()
     .from('contacts')
     .update({ last_reply_at: new Date().toISOString(), updated_at: new Date().toISOString() })
     .eq('ig_user_id', igUserId)
+
+  if (error) throw new Error(`Falha ao registrar resposta da pessoa: ${error.message}`)
 }
 
 export async function registrarAutomacaoUsada(
   contactId: string,
   automationId: string
 ): Promise<void> {
-  await supabaseAdmin()
+  const { error } = await supabaseAdmin()
     .from('contacts')
     .update({ last_automation_id: automationId, updated_at: new Date().toISOString() })
     .eq('id', contactId)
+
+  if (error) throw new Error(`Falha ao registrar automação usada: ${error.message}`)
 }
 
 export async function registrarEnvioMeu(contactId: string): Promise<void> {
-  await supabaseAdmin()
+  const { error } = await supabaseAdmin()
     .from('contacts')
     .update({
       last_message_from_me_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     })
     .eq('id', contactId)
+
+  if (error) throw new Error(`Falha ao registrar envio: ${error.message}`)
 }
 
 /**

@@ -105,7 +105,22 @@ export async function POST(request: Request) {
           )
         }
 
-        if (linha.contact_id) await registrarEnvioMeu(linha.contact_id)
+        // Isolado do try/catch de envio do worker (lib/worker.ts): uma
+        // falha aqui é falha ao REGISTRAR, não falha ao ENVIAR. Se
+        // propagasse, classificarErro trataria como permanente=true e o
+        // worker chamaria marcarFalha numa mensagem que a Meta já aceitou
+        // (quebra a UI e deixa o teto de 200/h contar errado, já que só
+        // 'sent' entra na conta).
+        if (linha.contact_id) {
+          try {
+            await registrarEnvioMeu(linha.contact_id)
+          } catch (erro) {
+            console.error(
+              `[drain] enviada mas falha ao registrar envio (contato ${linha.contact_id}):`,
+              erro instanceof Error ? erro.message : String(erro)
+            )
+          }
+        }
       },
     })
 

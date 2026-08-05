@@ -37,11 +37,17 @@ if (cfgErro || cfg?.length !== 1) {
   console.log('ok     config tem exatamente 1 linha')
 }
 
-// As funções de fila precisam existir e ser chamáveis, SEM mutar
-// nenhuma linha real — claim_queue_batch e reclaim_stale_queue mudam
-// estado da fila, e uma verificação não pode arriscar interferir com
+// Desde a Task 19 esta checagem só confirma EXISTÊNCIA (via pg_proc), sem
+// chamar as funções de verdade — claim_queue_batch e reclaim_stale_queue
+// mudam estado da fila, e uma verificação não pode arriscar interferir com
 // uma drenagem em andamento.
-for (const nome of ['claim_queue_batch', 'reclaim_stale_queue']) {
+for (const nome of [
+  'claim_queue_batch',
+  'reclaim_stale_queue',
+  'try_lock_drain',
+  'unlock_drain',
+  'verificar_funcao_existe',
+]) {
   const { data: existe, error: erro } = await db.rpc('verificar_funcao_existe', { p_nome: nome })
   if (erro || !existe) {
     console.error(`FALHA  ${nome}: ${erro?.message ?? 'função não encontrada'}`)
@@ -49,6 +55,15 @@ for (const nome of ['claim_queue_batch', 'reclaim_stale_queue']) {
   } else {
     console.log(`ok     ${nome} existe`)
   }
+}
+
+// Coluna nova da Task 19 (dedupe do webhook por status).
+const { error: statusErro } = await db.from('events').select('status').limit(0)
+if (statusErro) {
+  console.error(`FALHA  events.status: ${statusErro.message}`)
+  falhas++
+} else {
+  console.log('ok     events.status existe')
 }
 
 // Teste de escrita real: é aqui que "permission denied" apareceria se os
