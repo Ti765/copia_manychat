@@ -6446,15 +6446,17 @@ export async function drenar(
 
     // Isolado do resto do lote: uma falha aqui (ex: erro de banco ao
     // buscar o contato para checar a janela de 24h) não pode derrubar as
-    // linhas seguintes — trata como o mesmo tipo de falha temporária que
-    // um erro de envio, reagendando ou desistindo pelo mesmo orçamento de
-    // tentativas.
+    // linhas seguintes. Não usa classificarErro: podeEnviarLinha só lê o
+    // banco, nunca fala com a Meta, então o erro nunca é ErroInstagram —
+    // classificarErro sempre devolveria permanente=true e nunca
+    // reagendaria. O orçamento de tentativas já limita o retrabalho, então
+    // basta ele para decidir entre reagendar e desistir.
     let permissao: { ok: true } | { ok: false; motivo: string }
     try {
       permissao = await deps.podeEnviarLinha(linha, deps.agora())
     } catch (erro) {
-      const { mensagem, permanente } = classificarErro(erro)
-      if (permanente || linha.attempts >= MAX_TENTATIVAS) {
+      const mensagem = erro instanceof Error ? erro.message : String(erro)
+      if (linha.attempts >= MAX_TENTATIVAS) {
         await deps.marcarFalha(linha.id, mensagem)
         resumo.falhas++
       } else {
