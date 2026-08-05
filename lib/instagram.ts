@@ -3,6 +3,7 @@ import type { SendPayload } from './types'
 
 export const GRAPH = 'https://graph.instagram.com/v25.0'
 const OAUTH_TOKEN_URL = 'https://api.instagram.com/oauth/access_token'
+const TIMEOUT_PADRAO_MS = 10_000
 
 export type Destino =
   | { tipo: 'id'; igsid: string }
@@ -18,29 +19,52 @@ export class ErroInstagram extends Error {
     this.name = 'ErroInstagram'
     this.status = status
     this.code = code
-    // Temporário: vale tentar de novo (sobrecarga, instabilidade, rede).
-    // Permanente: a pessoa bloqueou, o comentário foi apagado, falta
-    // permissão — repetir só gasta tentativa e enche o painel de ruído.
-    this.permanente = !(status === 429 || status >= 500 || status === 0)
+    // Temporário: vale tentar de novo (sobrecarga, instabilidade, rede,
+    // rate limit). Códigos 4 ("Application request limit reached") e 32
+    // ("Page request limit reached") são os limites de taxa clássicos da
+    // Meta — às vezes vêm com status diferente de 429, mas são o mesmo
+    // tipo de erro. Permanente: a pessoa bloqueou, o comentário foi
+    // apagado, falta permissão — repetir só gasta tentativa.
+    this.permanente = !(
+      status === 429 ||
+      status >= 500 ||
+      status === 0 ||
+      code === 4 ||
+      code === 32
+    )
   }
 }
 
 async function chamar(
   url: string,
-  init: RequestInit & { corpo?: unknown } = {}
+  init: RequestInit & { corpo?: unknown; timeoutMs?: number } = {}
 ): Promise<unknown> {
-  const { corpo, ...resto } = init
+  const { corpo, headers, timeoutMs = TIMEOUT_PADRAO_MS, ...resto } = init
+
+  const controlador = new AbortController()
+  const timer = setTimeout(() => controlador.abort(), timeoutMs)
 
   let resposta: Response
   try {
     resposta = await fetch(url, {
       ...resto,
-      headers: corpo ? { 'content-type': 'application/json' } : undefined,
+      headers: { ...headers, ...(corpo ? { 'content-type': 'application/json' } : {}) },
       body: corpo ? JSON.stringify(corpo) : undefined,
+      signal: controlador.signal,
     })
   } catch (e) {
-    // status 0 = nunca chegou resposta. Sempre temporário.
-    throw new ErroInstagram(`Falha de rede: ${(e as Error).message}`, 0, null)
+    // Abort por timeout tem seu próprio nome de erro — sem distinguir,
+    // viraria uma mensagem de "falha de rede" genérica e enganosa.
+    const foiTimeout = e instanceof Error && e.name === 'AbortError'
+    throw new ErroInstagram(
+      foiTimeout
+        ? `Tempo limite de ${timeoutMs}ms excedido ao chamar a Meta`
+        : `Falha de rede: ${(e as Error).message}`,
+      0,
+      null
+    )
+  } finally {
+    clearTimeout(timer)
   }
 
   const dados = (await resposta.json().catch(() => null)) as
@@ -115,10 +139,14 @@ export async function enviarMensagem(
   destino: Destino,
   payload: SendPayload
 ): Promise<void> {
-  const url = `${GRAPH}/${igUserId}/messages?access_token=${encodeURIComponent(token)}`
+  const url = `${GRAPH}/${igUserId}/messages`
 
   try {
-    await chamar(url, { method: 'POST', corpo: corpoDeEnvio(destino, payload) })
+    await chamar(url, {
+      method: 'POST',
+      corpo: corpoDeEnvio(destino, payload),
+      headers: { authorization: `Bearer ${token}` },
+    })
   } catch (erro) {
     const rico = payload.type === 'button' || payload.type === 'quick_replies'
 
@@ -136,6 +164,7 @@ export async function enviarMensagem(
       await chamar(url, {
         method: 'POST',
         corpo: corpoDeEnvio(destino, { type: 'text', text: textoSimples(payload) }),
+        headers: { authorization: `Bearer ${token}` },
       })
       return
     }
@@ -159,16 +188,17 @@ export async function responderComentario(
   commentId: string,
   texto: string
 ): Promise<void> {
-  await chamar(
-    `${GRAPH}/${commentId}/replies?access_token=${encodeURIComponent(token)}`,
-    { method: 'POST', corpo: { message: texto } }
-  )
+  await chamar(`${GRAPH}/${commentId}/replies`, {
+    method: 'POST',
+    corpo: { message: texto },
+    headers: { authorization: `Bearer ${token}` },
+  })
 }
 
 export async function buscarPerfil(token: string) {
-  return (await chamar(
-    `${GRAPH}/me?fields=user_id,username,name,profile_picture_url&access_token=${encodeURIComponent(token)}`
-  )) as {
+  return (await chamar(`${GRAPH}/me?fields=user_id,username,name,profile_picture_url`, {
+    headers: { authorization: `Bearer ${token}` },
+  })) as {
     user_id: string
     username: string
     name: string | null
@@ -186,9 +216,9 @@ export async function buscarUsername(
   igsid: string
 ): Promise<string | null> {
   try {
-    const dados = (await chamar(
-      `${GRAPH}/${igsid}?fields=name,username&access_token=${encodeURIComponent(token)}`
-    )) as { username?: string }
+    const dados = (await chamar(`${GRAPH}/${igsid}?fields=name,username`, {
+      headers: { authorization: `Bearer ${token}` },
+    })) as { username?: string }
     return dados?.username ?? null
   } catch {
     return null
@@ -198,10 +228,10 @@ export async function buscarUsername(
 export async function assinarWebhooks(token: string, igUserId: string): Promise<void> {
   // NUNCA incluir message_echoes: é campo separado e traria de volta as
   // mensagens que nós mesmos enviamos, fazendo o app responder a si mesmo.
-  await chamar(
-    `${GRAPH}/${igUserId}/subscribed_apps?subscribed_fields=comments,messages&access_token=${encodeURIComponent(token)}`,
-    { method: 'POST' }
-  )
+  await chamar(`${GRAPH}/${igUserId}/subscribed_apps?subscribed_fields=comments,messages`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}` },
+  })
 }
 
 export interface Midia {
@@ -220,10 +250,10 @@ export async function listarMidias(
   apos?: string
 ): Promise<{ itens: Midia[]; proximo: string | null }> {
   const campos = 'id,media_type,media_url,thumbnail_url,caption,permalink,timestamp'
-  let url = `${GRAPH}/${igUserId}/media?fields=${campos}&limit=25&access_token=${encodeURIComponent(token)}`
+  let url = `${GRAPH}/${igUserId}/media?fields=${campos}&limit=25`
   if (apos) url += `&after=${encodeURIComponent(apos)}`
 
-  const dados = (await chamar(url)) as {
+  const dados = (await chamar(url, { headers: { authorization: `Bearer ${token}` } })) as {
     data?: Midia[]
     paging?: { cursors?: { after?: string }; next?: string }
   }
@@ -250,10 +280,10 @@ export async function listarComentarios(
   mediaId: string,
   apos?: string
 ): Promise<{ itens: Comentario[]; proximo: string | null }> {
-  let url = `${GRAPH}/${mediaId}/comments?fields=id,text,timestamp,username,from&limit=50&access_token=${encodeURIComponent(token)}`
+  let url = `${GRAPH}/${mediaId}/comments?fields=id,text,timestamp,username,from&limit=50`
   if (apos) url += `&after=${encodeURIComponent(apos)}`
 
-  const dados = (await chamar(url)) as {
+  const dados = (await chamar(url, { headers: { authorization: `Bearer ${token}` } })) as {
     data?: Array<{
       id: string
       text?: string

@@ -7,6 +7,12 @@ describe('redirectUriDe', () => {
       'https://app.vercel.app/api/oauth/callback'
     )
   })
+
+  it('remove barra final do appUrl para nao gerar barra dupla', () => {
+    expect(redirectUriDe('https://app.vercel.app/')).toBe(
+      'https://app.vercel.app/api/oauth/callback'
+    )
+  })
 })
 
 describe('gerarState', () => {

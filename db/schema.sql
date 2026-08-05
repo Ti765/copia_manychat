@@ -311,6 +311,18 @@ as $$
   select coalesce(count(*), 0)::integer from resgatadas;
 $$;
 
+-- Existe só para scripts/verificar-banco.mjs poder confirmar que as
+-- funções da fila existem sem CHAMÁ-LAS de verdade — claim_queue_batch e
+-- reclaim_stale_queue mutam linhas reais da fila, e um script de
+-- verificação não deveria arriscar interferir com uma drenagem em
+-- andamento.
+create or replace function verificar_funcao_existe(p_nome text)
+returns boolean
+language sql
+as $$
+  select exists (select 1 from pg_proc where proname = p_nome);
+$$;
+
 alter table config add column if not exists drain_locked_at timestamptz;
 
 -- ============================================================

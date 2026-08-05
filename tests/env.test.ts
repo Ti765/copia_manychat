@@ -33,3 +33,23 @@ describe('parseEnv', () => {
     )
   })
 })
+
+describe('parseEnv — URL de APP_URL e SUPABASE_URL', () => {
+  it('aceita http://localhost para desenvolvimento local', () => {
+    expect(parseEnv({ ...completo, APP_URL: 'http://localhost:3000' }).APP_URL).toBe(
+      'http://localhost:3000'
+    )
+  })
+
+  it('recusa caminho relativo', () => {
+    expect(() => parseEnv({ ...completo, APP_URL: '/' })).toThrow(/APP_URL/)
+  })
+
+  it('recusa URL incompleta', () => {
+    expect(() => parseEnv({ ...completo, SUPABASE_URL: 'https://' })).toThrow(/SUPABASE_URL/)
+  })
+
+  it('recusa protocolo que nao seja http/https', () => {
+    expect(() => parseEnv({ ...completo, APP_URL: 'ftp://exemplo.com' })).toThrow(/APP_URL/)
+  })
+})

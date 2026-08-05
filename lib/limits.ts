@@ -45,13 +45,14 @@ export function validarTextoTemplate(texto: string): string | null {
 export function validarTituloBotao(titulo: string): string | null {
   if (!titulo.trim()) return 'O rótulo do botão não pode ficar vazio.'
 
-  if (titulo.length > IG_LIMITS.BUTTON_TITLE_CHARS) {
-    return `O rótulo tem ${titulo.length} caracteres e o limite é ${IG_LIMITS.BUTTON_TITLE_CHARS} caracteres.`
+  const tamanho = Array.from(titulo).length
+  if (tamanho > IG_LIMITS.BUTTON_TITLE_CHARS) {
+    return `O rótulo tem ${tamanho} caracteres e o limite é ${IG_LIMITS.BUTTON_TITLE_CHARS} caracteres.`
   }
 
   return null
 }
 
 export function truncarTitulo(titulo: string): string {
-  return titulo.slice(0, IG_LIMITS.QUICK_REPLY_TITLE_CHARS)
+  return Array.from(titulo).slice(0, IG_LIMITS.QUICK_REPLY_TITLE_CHARS).join('')
 }

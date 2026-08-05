@@ -81,3 +81,20 @@ describe('truncarTitulo', () => {
     expect(truncarTitulo('a'.repeat(30))).toHaveLength(20)
   })
 })
+
+describe('truncarTitulo e validarTituloBotao — code point, nao UTF-16', () => {
+  it('nao corta um emoji ao meio quando ele cai exatamente no limite', () => {
+    const titulo = 'a'.repeat(19) + '🎉'
+    expect(truncarTitulo(titulo + 'sobra')).toBe(titulo)
+  })
+
+  it('conta emoji como 1 caractere, nao 2', () => {
+    const titulo = 'a'.repeat(19) + '🎉'
+    expect(validarTituloBotao(titulo)).toBeNull()
+  })
+
+  it('recusa quando passa de 20 code points mesmo com emoji', () => {
+    const titulo = 'a'.repeat(20) + '🎉'
+    expect(validarTituloBotao(titulo)).toMatch(/21 caracteres/)
+  })
+})

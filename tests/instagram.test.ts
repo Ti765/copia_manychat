@@ -15,11 +15,15 @@ afterEach(() => {
 
 /** Cria um fetch falso que devolve as respostas na ordem informada. */
 function fetchFalso(respostas: Array<{ status: number; body: unknown }>) {
-  const chamadas: Array<{ url: string; body: unknown }> = []
+  const chamadas: Array<{ url: string; body: unknown; headers: Record<string, string> }> = []
   let i = 0
 
   const fake = vi.fn(async (url: string, init?: RequestInit) => {
-    chamadas.push({ url, body: init?.body ? JSON.parse(String(init.body)) : null })
+    chamadas.push({
+      url,
+      body: init?.body ? JSON.parse(String(init.body)) : null,
+      headers: (init?.headers as Record<string, string>) ?? {},
+    })
     const r = respostas[Math.min(i, respostas.length - 1)]
     i++
     return {
@@ -278,4 +282,58 @@ describe('paginacao — so continua quando existe proxima pagina de verdade', ()
     const r = await listarComentarios('tok', 'm-1')
     expect(r.proximo).toBeNull()
   })
+})
+
+describe('token via header, nunca via query string', () => {
+  it('enviarMensagem manda o token no header Authorization, nao na URL', async () => {
+    const chamadas = fetchFalso([{ status: 200, body: { message_id: 'm1' } }])
+    await enviarMensagem('tok-secreto', '1', { tipo: 'id', igsid: '99' }, { type: 'text', text: 'oi' })
+    expect(chamadas[0].url).not.toContain('tok-secreto')
+    expect(chamadas[0].headers.authorization).toBe('Bearer tok-secreto')
+  })
+
+  it('assinarWebhooks tambem usa o header', async () => {
+    const chamadas = fetchFalso([{ status: 200, body: {} }])
+    await assinarWebhooks('tok-secreto', '1')
+    expect(chamadas[0].url).not.toContain('tok-secreto')
+    expect(chamadas[0].headers.authorization).toBe('Bearer tok-secreto')
+  })
+})
+
+describe('ErroInstagram — codigos 4 e 32 sao temporarios mesmo sem status 429', () => {
+  it('codigo 4 (limite de chamadas do app)', async () => {
+    fetchFalso([{ status: 400, body: { error: { message: 'limite', code: 4 } } }])
+    const erro = await erroDe(
+      enviarMensagem('tok', '1', { tipo: 'id', igsid: '9' }, { type: 'text', text: 'oi' })
+    )
+    expect(erro.permanente).toBe(false)
+  })
+
+  it('codigo 32 (limite de chamadas da pagina)', async () => {
+    fetchFalso([{ status: 400, body: { error: { message: 'limite', code: 32 } } }])
+    const erro = await erroDe(
+      enviarMensagem('tok', '1', { tipo: 'id', igsid: '9' }, { type: 'text', text: 'oi' })
+    )
+    expect(erro.permanente).toBe(false)
+  })
+})
+
+describe('chamar — timeout', () => {
+  it('abortada por timeout vira ErroInstagram temporario', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((_url: string, init?: RequestInit) => {
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+          })
+        })
+      })
+    )
+    const erro = await erroDe(
+      enviarMensagem('tok', '1', { tipo: 'id', igsid: '9' }, { type: 'text', text: 'oi' })
+    )
+    expect(erro.permanente).toBe(false)
+    expect(erro.message).toMatch(/[Tt]empo limite/)
+  }, 15_000)
 })

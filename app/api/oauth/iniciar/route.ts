@@ -12,7 +12,10 @@ export async function GET() {
   const jar = await cookies()
   jar.set(COOKIE_STATE, state, {
     httpOnly: true,
-    secure: true,
+    // https em produção; http só é aceitável em localhost/túnel de teste
+    // local — sem isso, testar o fluxo OAuth localmente falha em
+    // navegadores (Safari) que recusam cookie Secure fora de HTTPS.
+    secure: env.APP_URL.startsWith('https://'),
     sameSite: 'lax',
     maxAge: 600,
     path: '/api/oauth',

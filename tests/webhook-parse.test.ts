@@ -3,6 +3,29 @@ import { extrairEventos } from '@/lib/webhook-parse'
 
 const DONO = 'owner-1'
 
+/** Monta um payload de webhook de comentário, sobrescrevendo o timestamp. */
+function comentario(overrides: { timestamp: string | number }) {
+  return {
+    entry: [
+      {
+        id: DONO,
+        changes: [
+          {
+            field: 'comments',
+            value: {
+              id: 'c-1',
+              text: 'quero',
+              timestamp: overrides.timestamp,
+              media: { id: 'm-1' },
+              from: { id: 'visitante-1', username: 'joao' },
+            },
+          },
+        ],
+      },
+    ],
+  }
+}
+
 describe('extrairEventos — comentario', () => {
   it('extrai os campos do evento de comentario', () => {
     const corpo = {
@@ -33,7 +56,7 @@ describe('extrairEventos — comentario', () => {
         externalId: 'c-1',
         commentId: 'c-1',
         commentText: 'quero',
-        commentCreatedAt: '2026-08-04T12:00:00+0000',
+        commentCreatedAt: '2026-08-04T12:00:00.000Z',
         mediaId: 'm-1',
         fromIgId: 'visitante-1',
         fromUsername: 'joao',
@@ -266,5 +289,36 @@ describe('extrairEventos — robustez', () => {
       ],
     }
     expect(extrairEventos(corpo, DONO)).toHaveLength(2)
+  })
+})
+
+describe('commentCreatedAt — tolerante a epoch numerico, sempre uma data valida', () => {
+  it('converte epoch em segundos para ISO', () => {
+    const eventos = extrairEventos(
+      comentario({ timestamp: 1712131200 }),
+      'dono-1'
+    )
+    expect(eventos[0]).toMatchObject({ tipo: 'comment' })
+    expect(new Date((eventos[0] as { commentCreatedAt: string }).commentCreatedAt).getTime()).toBe(
+      1712131200 * 1000
+    )
+  })
+
+  it('mantem string ISO valida como esta', () => {
+    const eventos = extrairEventos(
+      comentario({ timestamp: '2026-08-04T12:00:00Z' }),
+      'dono-1'
+    )
+    expect((eventos[0] as { commentCreatedAt: string }).commentCreatedAt).toBe(
+      '2026-08-04T12:00:00.000Z'
+    )
+  })
+
+  it('timestamp invalido cai no fallback (agora) em vez de virar Invalid Date', () => {
+    const antes = Date.now()
+    const eventos = extrairEventos(comentario({ timestamp: 'nao-e-uma-data' }), 'dono-1')
+    const commentCreatedAt = (eventos[0] as { commentCreatedAt: string }).commentCreatedAt
+    expect(new Date(commentCreatedAt).getTime()).toBeGreaterThanOrEqual(antes)
+    expect(Number.isNaN(new Date(commentCreatedAt).getTime())).toBe(false)
   })
 })

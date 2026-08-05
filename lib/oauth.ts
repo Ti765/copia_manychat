@@ -13,7 +13,7 @@ export function gerarState(): string {
 }
 
 export function redirectUriDe(appUrl: string): string {
-  return `${appUrl}/api/oauth/callback`
+  return `${appUrl.replace(/\/+$/, '')}/api/oauth/callback`
 }
 
 /**

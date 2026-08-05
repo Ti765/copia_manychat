@@ -25,6 +25,27 @@ export type EventoRecebido =
  * de estourar. Um evento malformado não pode derrubar o webhook, senão a
  * Meta passa a considerar o endpoint instável e reduz a entrega.
  */
+/**
+ * O formato exato do timestamp no webhook de comentário não tem exemplo
+ * público fechado — a API REST usa ISO 8601, mas a Meta às vezes manda
+ * epoch em segundos em outros webhooks. Aceita os dois formatos e SEMPRE
+ * valida que produz uma data de verdade antes de usar; qualquer coisa que
+ * não vire uma data válida cai no mesmo fallback de hoje (agora).
+ */
+function paraDataIsoValida(bruto: unknown): string {
+  if (typeof bruto === 'number') {
+    const data = new Date(bruto * 1000)
+    if (!Number.isNaN(data.getTime())) return data.toISOString()
+  }
+
+  if (typeof bruto === 'string' && bruto) {
+    const data = new Date(bruto)
+    if (!Number.isNaN(data.getTime())) return data.toISOString()
+  }
+
+  return new Date().toISOString()
+}
+
 export function extrairEventos(corpo: unknown, ownerIgId: string): EventoRecebido[] {
   const raiz = corpo as { entry?: unknown[] } | null
   if (!raiz?.entry || !Array.isArray(raiz.entry)) return []
@@ -54,7 +75,7 @@ export function extrairEventos(corpo: unknown, ownerIgId: string): EventoRecebid
         value?: {
           id?: string
           text?: string
-          timestamp?: string
+          timestamp?: string | number
           media?: { id?: string }
           from?: { id?: string; username?: string }
         }
@@ -70,7 +91,7 @@ export function extrairEventos(corpo: unknown, ownerIgId: string): EventoRecebid
         externalId: v.id,
         commentId: v.id,
         commentText: v.text ?? '',
-        commentCreatedAt: v.timestamp ?? new Date().toISOString(),
+        commentCreatedAt: paraDataIsoValida(v.timestamp),
         mediaId: v.media.id,
         fromIgId: v.from.id,
         fromUsername: v.from.username ?? null,

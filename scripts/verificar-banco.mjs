@@ -37,38 +37,47 @@ if (cfgErro || cfg?.length !== 1) {
   console.log('ok     config tem exatamente 1 linha')
 }
 
-// As funções de fila precisam existir e ser chamáveis
-const { error: claimErro } = await db.rpc('claim_queue_batch', { p_limit: 1 })
-if (claimErro) {
-  console.error(`FALHA  claim_queue_batch: ${claimErro.message}`)
-  falhas++
-} else {
-  console.log('ok     claim_queue_batch responde')
-}
-
-const { error: reclaimErro } = await db.rpc('reclaim_stale_queue')
-if (reclaimErro) {
-  console.error(`FALHA  reclaim_stale_queue: ${reclaimErro.message}`)
-  falhas++
-} else {
-  console.log('ok     reclaim_stale_queue responde')
+// As funções de fila precisam existir e ser chamáveis, SEM mutar
+// nenhuma linha real — claim_queue_batch e reclaim_stale_queue mudam
+// estado da fila, e uma verificação não pode arriscar interferir com
+// uma drenagem em andamento.
+for (const nome of ['claim_queue_batch', 'reclaim_stale_queue']) {
+  const { data: existe, error: erro } = await db.rpc('verificar_funcao_existe', { p_nome: nome })
+  if (erro || !existe) {
+    console.error(`FALHA  ${nome}: ${erro?.message ?? 'função não encontrada'}`)
+    falhas++
+  } else {
+    console.log(`ok     ${nome} existe`)
+  }
 }
 
 // Teste de escrita real: é aqui que "permission denied" apareceria se os
 // GRANTs não tivessem sido aplicados.
-const { data: escrita, error: escritaErro } = await db
-  .from('automations')
-  .insert({ name: 'teste de escrita' })
-  .select('id')
-  .single()
+let idTeste = null
+try {
+  const { data: escrita, error: escritaErro } = await db
+    .from('automations')
+    .insert({ name: 'teste de escrita' })
+    .select('id')
+    .single()
 
-if (escritaErro) {
-  console.error(`FALHA  escrita em automations: ${escritaErro.message}`)
-  falhas++
-} else {
-  console.log('ok     escrita em automations')
-  await db.from('automations').delete().eq('id', escrita.id)
-  console.log('ok     limpeza do registro de teste')
+  if (escritaErro) {
+    console.error(`FALHA  escrita em automations: ${escritaErro.message}`)
+    falhas++
+  } else {
+    console.log('ok     escrita em automations')
+    idTeste = escrita.id
+  }
+} finally {
+  if (idTeste) {
+    const { error: limpezaErro } = await db.from('automations').delete().eq('id', idTeste)
+    if (limpezaErro) {
+      console.error(`FALHA  limpeza do registro de teste: ${limpezaErro.message}`)
+      falhas++
+    } else {
+      console.log('ok     limpeza do registro de teste')
+    }
+  }
 }
 
 console.log(falhas === 0 ? '\nBanco verificado com sucesso.' : `\n${falhas} falha(s).`)
