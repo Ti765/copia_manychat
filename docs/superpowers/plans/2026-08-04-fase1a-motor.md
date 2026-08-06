@@ -329,7 +329,7 @@ Criar `lib/env.ts`:
 ```typescript
 import { z } from 'zod'
 
-const obrigatoria = z.string().min(1)
+const obrigatoria = z.string().trim().min(1)
 
 const schema = z.object({
   SUPABASE_URL: obrigatoria,
@@ -1942,9 +1942,10 @@ export function primeiroContato(
     mediaId: alvo.mediaId,
     commentCreatedAt: alvo.commentCreatedAt,
     delayMinutes: 0,
-    // Resposta privada tem prazo próprio (7 dias do comentário) e DM de
-    // primeiro contato responde a uma mensagem que a pessoa acabou de
-    // mandar — nos dois casos a janela está aberta por definição.
+    // Resposta privada não tem conceito de janela de 24h — tem prazo
+    // próprio (7 dias do comentário, checado na fila). DM de primeiro
+    // contato não precisa checar porque responde a uma mensagem que a
+    // pessoa acabou de mandar, então a janela está necessariamente aberta.
     requiresOpenWindow: false,
   } as const
 
@@ -1963,6 +1964,15 @@ export function primeiroContato(
     ]
   }
 
+  // Sem lembrete, o link vai já nesta mensagem — mas só se ele existir.
+  // Automação mal configurada (sem lembrete e sem link) não pode virar
+  // uma chamada real à Meta com botão de URL vazia: isso manda uma
+  // mensagem quebrada para uma pessoa de verdade. Trata como automação
+  // incompleta e não enfileira nada.
+  if (!a.linkUrl) {
+    return []
+  }
+
   return [
     {
       ...base,
@@ -1970,7 +1980,7 @@ export function primeiroContato(
         type: 'button',
         text: texto,
         buttonLabel: a.linkButtonLabel ?? 'Acessar',
-        buttonUrl: a.linkUrl ?? '',
+        buttonUrl: a.linkUrl,
       },
     },
   ]
@@ -2250,11 +2260,7 @@ export function routeMessage(input: MessageInput): RouteResult {
       return { action: 'ignore', reason: 'automacao do botao nao existe mais' }
     }
 
-    return {
-      action: 'enqueue',
-      automationId: automacao.id,
-      drafts: followupDrafts(automacao, input.fromIgId),
-    }
+    return paraResultado(automacao.id, followupDrafts(automacao, input.fromIgId))
   }
 
   // Qualquer outro payload de botão não é nosso (ex: 'QF:' do qualificador).
@@ -2290,16 +2296,28 @@ export function routeMessage(input: MessageInput): RouteResult {
     return { action: 'ignore', reason: 'automacao sem DM de boas-vindas' }
   }
 
-  return {
-    action: 'enqueue',
-    automationId: automacao.id,
-    drafts: primeiroContato(automacao, {
+  return paraResultado(
+    automacao.id,
+    primeiroContato(automacao, {
       contactIgId: input.fromIgId,
       commentId: null,
       mediaId: null,
       commentCreatedAt: null,
-    }),
+    })
+  )
+}
+
+/**
+ * Um "enqueue" sem nenhum draft não pode chegar ao chamador: ele marcaria
+ * a automação como usada (last_automation_id) sem nada ter sido enviado —
+ * a pessoa fica presa numa automação "ativa" que nunca mandou mensagem.
+ * Acontece quando a automação está incompleta (sem link, seção anterior).
+ */
+function paraResultado(automationId: string, drafts: QueueDraft[]): RouteResult {
+  if (drafts.length === 0) {
+    return { action: 'ignore', reason: 'automacao incompleta, nada a enviar' }
   }
+  return { action: 'enqueue', automationId, drafts }
 }
 
 /**
@@ -2311,6 +2329,12 @@ export function followupDrafts(
   a: AutomationForRouting,
   contactIgId: string
 ): QueueDraft[] {
+  // Automação incompleta (sem link cadastrado) não pode virar uma chamada
+  // real à Meta com botão de URL vazia — mesma proteção de primeiroContato.
+  if (!a.linkUrl) {
+    return []
+  }
+
   const base = {
     automationId: a.id,
     contactIgId,
@@ -2331,7 +2355,7 @@ export function followupDrafts(
         type: 'button',
         text: a.linkText ?? '',
         buttonLabel: a.linkButtonLabel ?? 'Acessar',
-        buttonUrl: a.linkUrl ?? '',
+        buttonUrl: a.linkUrl,
       },
     },
   ]
@@ -2406,6 +2430,9 @@ import {
   corpoDeEnvio,
   enviarMensagem,
   buscarUsername,
+  assinarWebhooks,
+  listarMidias,
+  listarComentarios,
   ErroInstagram,
 } from '@/lib/instagram'
 
@@ -2547,51 +2574,79 @@ describe('enviarMensagem — degradacao graciosa da resposta privada', () => {
     await enviarMensagem('tok', '1', { tipo: 'id', igsid: '99' }, { type: 'text', text: 'oi' })
     expect(chamadas).toHaveLength(1)
   })
+
+  it('erro temporario (429) NAO aciona o fallback: insistir agora so pioraria', async () => {
+    const chamadas = fetchFalso([
+      { status: 429, body: { error: { message: 'rate limit', code: 4 } } },
+    ])
+
+    await expect(
+      enviarMensagem('tok', '1', { tipo: 'comment', commentId: 'c-1' }, {
+        type: 'button',
+        text: 'Aqui está',
+        buttonLabel: 'Acessar',
+        buttonUrl: 'https://exemplo.com',
+      })
+    ).rejects.toMatchObject({ permanente: false })
+
+    expect(chamadas).toHaveLength(1)
+  })
 })
+
+/**
+ * Espera que a promessa rejeite com ErroInstagram e devolve o erro já
+ * tipado. Sem isso, `.catch((e) => e as ErroInstagram)` sobre uma
+ * `Promise<void>` produz `Promise<void | ErroInstagram>` e o tsc recusa
+ * qualquer acesso a `.permanente`/`.message` no resultado.
+ */
+async function erroDe(promessa: Promise<unknown>): Promise<ErroInstagram> {
+  try {
+    await promessa
+  } catch (e) {
+    if (e instanceof ErroInstagram) return e
+    throw e
+  }
+  throw new Error('esperava que a promessa rejeitasse com ErroInstagram')
+}
 
 describe('ErroInstagram — classificacao temporario x permanente', () => {
   it('429 e temporario', async () => {
     fetchFalso([{ status: 429, body: { error: { message: 'rate limit', code: 4 } } }])
-    const erro = await enviarMensagem('tok', '1', { tipo: 'id', igsid: '9' }, {
-      type: 'text',
-      text: 'oi',
-    }).catch((e) => e as ErroInstagram)
+    const erro = await erroDe(
+      enviarMensagem('tok', '1', { tipo: 'id', igsid: '9' }, { type: 'text', text: 'oi' })
+    )
     expect(erro.permanente).toBe(false)
   })
 
   it('500 e temporario', async () => {
     fetchFalso([{ status: 500, body: { error: { message: 'servidor', code: 2 } } }])
-    const erro = await enviarMensagem('tok', '1', { tipo: 'id', igsid: '9' }, {
-      type: 'text',
-      text: 'oi',
-    }).catch((e) => e as ErroInstagram)
+    const erro = await erroDe(
+      enviarMensagem('tok', '1', { tipo: 'id', igsid: '9' }, { type: 'text', text: 'oi' })
+    )
     expect(erro.permanente).toBe(false)
   })
 
   it('400 e permanente: tentar de novo nunca vai passar', async () => {
     fetchFalso([{ status: 400, body: { error: { message: 'bloqueado', code: 10 } } }])
-    const erro = await enviarMensagem('tok', '1', { tipo: 'id', igsid: '9' }, {
-      type: 'text',
-      text: 'oi',
-    }).catch((e) => e as ErroInstagram)
+    const erro = await erroDe(
+      enviarMensagem('tok', '1', { tipo: 'id', igsid: '9' }, { type: 'text', text: 'oi' })
+    )
     expect(erro.permanente).toBe(true)
   })
 
   it('falha de rede e temporaria', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('fetch failed') }))
-    const erro = await enviarMensagem('tok', '1', { tipo: 'id', igsid: '9' }, {
-      type: 'text',
-      text: 'oi',
-    }).catch((e) => e as ErroInstagram)
+    const erro = await erroDe(
+      enviarMensagem('tok', '1', { tipo: 'id', igsid: '9' }, { type: 'text', text: 'oi' })
+    )
     expect(erro.permanente).toBe(false)
   })
 
   it('mensagem do erro guarda o texto que a Meta devolveu', async () => {
     fetchFalso([{ status: 400, body: { error: { message: 'usuario bloqueou', code: 10 } } }])
-    const erro = await enviarMensagem('tok', '1', { tipo: 'id', igsid: '9' }, {
-      type: 'text',
-      text: 'oi',
-    }).catch((e) => e as ErroInstagram)
+    const erro = await erroDe(
+      enviarMensagem('tok', '1', { tipo: 'id', igsid: '9' }, { type: 'text', text: 'oi' })
+    )
     expect(erro.message).toMatch(/usuario bloqueou/)
   })
 })
@@ -2610,6 +2665,45 @@ describe('buscarUsername — melhor esforco', () => {
   it('devolve null em falha de rede', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('rede') }))
     expect(await buscarUsername('tok', '99')).toBeNull()
+  })
+})
+
+describe('assinarWebhooks — nunca inclui message_echoes', () => {
+  it('assina so comments e messages', async () => {
+    const chamadas = fetchFalso([{ status: 200, body: {} }])
+    await assinarWebhooks('tok', '1')
+    expect(chamadas[0].url).toContain('subscribed_fields=comments,messages')
+    expect(chamadas[0].url).not.toContain('message_echoes')
+  })
+})
+
+describe('paginacao — so continua quando existe proxima pagina de verdade', () => {
+  it('devolve o cursor quando paging.next existe', async () => {
+    fetchFalso([
+      {
+        status: 200,
+        body: {
+          data: [{ id: 'm-1', media_type: 'IMAGE', timestamp: '2026-08-01T00:00:00Z' }],
+          paging: { cursors: { after: 'cursor-abc' }, next: 'https://graph.instagram.com/...' },
+        },
+      },
+    ])
+    const r = await listarMidias('tok', '1')
+    expect(r.proximo).toBe('cursor-abc')
+  })
+
+  it('devolve null quando o cursor existe mas nao ha paging.next — senao a varredura nunca termina', async () => {
+    fetchFalso([
+      {
+        status: 200,
+        body: {
+          data: [{ id: 'c-1', text: 'oi', timestamp: '2026-08-01T00:00:00Z' }],
+          paging: { cursors: { after: 'cursor-que-nao-deveria-ser-usado' } },
+        },
+      },
+    ])
+    const r = await listarComentarios('tok', 'm-1')
+    expect(r.proximo).toBeNull()
   })
 })
 ```
@@ -2752,7 +2846,13 @@ export async function enviarMensagem(
     // simples, sem confirmar se aceita template. Se ela recusar o formato
     // rico, reenviamos como texto puro com o link embutido — melhor um
     // link clicável no texto que lead nenhum.
-    if (destino.tipo === 'comment' && rico && erro instanceof ErroInstagram) {
+    //
+    // erro.permanente é obrigatório aqui, não só "é ErroInstagram": um 429
+    // ou uma queda de conexão (status 0) são temporários — insistir na
+    // hora soma pressão num rate limit, ou pior, duplica a mensagem se a
+    // primeira tentativa já tiver sido entregue antes do erro de rede.
+    // Só um 4xx definitivo (a Meta recusou o FORMATO) justifica o fallback.
+    if (destino.tipo === 'comment' && rico && erro instanceof ErroInstagram && erro.permanente) {
       await chamar(url, {
         method: 'POST',
         corpo: corpoDeEnvio(destino, { type: 'text', text: textoSimples(payload) }),
@@ -2965,7 +3065,7 @@ export async function trocarCodigoPorTokenCurto(params: {
 - [ ] **Step 4: Rodar o teste e confirmar que passa**
 
 Run: `npm test tests/instagram.test.ts`
-Expected: PASS — 15 testes
+Expected: PASS — 21 testes
 
 - [ ] **Step 5: Commit**
 
@@ -3383,7 +3483,7 @@ O corpo do commit deve registrar: são três regras separadas e não uma com exc
 **Interfaces:**
 - Consumes: `supabaseAdmin()` (Task 2), `buscarUsername` (Task 9)
 - Produces de `lib/config.ts`:
-  - `interface ConfigApp { ig_user_id: string | null; ig_username: string | null; ig_name: string | null; profile_picture_url: string | null; access_token: string | null; token_expires_at: string | null; token_last_refresh_at: string | null; token_last_error: string | null; backfill_state: unknown }`
+  - `interface ConfigApp { ig_user_id: string | null; ig_username: string | null; ig_name: string | null; profile_picture_url: string | null; access_token: string | null; token_expires_at: string | null; token_last_refresh_at: string | null; token_last_error: string | null; backfill_state: unknown; created_at: string }`
   - `lerConfig(): Promise<ConfigApp>`
   - `gravarConfig(campos: Partial<ConfigApp> & Record<string, unknown>): Promise<void>`
   - `diasParaVencer(tokenExpiresAt: string | null, agora: Date): number | null`
@@ -3477,6 +3577,7 @@ export interface ConfigApp {
   token_last_refresh_at: string | null
   token_last_error: string | null
   backfill_state: unknown
+  created_at: string
 }
 
 export async function lerConfig(): Promise<ConfigApp> {
@@ -4133,6 +4234,51 @@ describe('extrairEventos — comentario', () => {
     }
     expect(extrairEventos(corpo, DONO)).toEqual([])
   })
+
+  it('descarta comentario sem id', () => {
+    const corpo = {
+      entry: [
+        {
+          id: DONO,
+          changes: [
+            {
+              field: 'comments',
+              value: { text: 'oi', media: { id: 'm-1' }, from: { id: 'v-1' } },
+            },
+          ],
+        },
+      ],
+    }
+    expect(extrairEventos(corpo, DONO)).toEqual([])
+  })
+
+  it('descarta comentario sem from.id', () => {
+    const corpo = {
+      entry: [
+        {
+          id: DONO,
+          changes: [
+            { field: 'comments', value: { id: 'c-1', text: 'oi', media: { id: 'm-1' } } },
+          ],
+        },
+      ],
+    }
+    expect(extrairEventos(corpo, DONO)).toEqual([])
+  })
+
+  it('descarta comentario sem media.id', () => {
+    const corpo = {
+      entry: [
+        {
+          id: DONO,
+          changes: [
+            { field: 'comments', value: { id: 'c-1', text: 'oi', from: { id: 'v-1' } } },
+          ],
+        },
+      ],
+    }
+    expect(extrairEventos(corpo, DONO)).toEqual([])
+  })
 })
 
 describe('extrairEventos — mensagem', () => {
@@ -4229,6 +4375,29 @@ describe('extrairEventos — mensagem', () => {
     expect(extrairEventos(corpo, DONO)).toEqual([])
   })
 
+  it('descarta por is_echo mesmo vindo de outro remetente que nao o dono', () => {
+    const corpo = {
+      entry: [
+        {
+          id: DONO,
+          messaging: [
+            { sender: { id: 'terceiro' }, message: { mid: 'mid-echo', text: 'oi', is_echo: true } },
+          ],
+        },
+      ],
+    }
+    expect(extrairEventos(corpo, DONO)).toEqual([])
+  })
+
+  it('descarta por remetente ser o dono mesmo sem is_echo', () => {
+    const corpo = {
+      entry: [
+        { id: DONO, messaging: [{ sender: { id: DONO }, message: { mid: 'mid-dono', text: 'oi' } }] },
+      ],
+    }
+    expect(extrairEventos(corpo, DONO)).toEqual([])
+  })
+
   it('descarta mensagem sem mid, que nao daria como deduplicar', () => {
     const corpo = {
       entry: [
@@ -4267,6 +4436,42 @@ describe('extrairEventos — robustez', () => {
 
   it('entry sem changes nem messaging nao estoura', () => {
     expect(extrairEventos({ entry: [{ id: DONO }] }, DONO)).toEqual([])
+  })
+
+  it('item nulo dentro de entry nao estoura e nao afeta os outros itens', () => {
+    const corpo = {
+      entry: [
+        null,
+        { id: DONO, messaging: [{ sender: { id: 'v-1' }, message: { mid: 'm-1', text: 'oi' } }] },
+      ],
+    }
+    expect(extrairEventos(corpo, DONO)).toHaveLength(1)
+  })
+
+  it('changes que nao e array nao estoura', () => {
+    expect(() =>
+      extrairEventos({ entry: [{ id: DONO, changes: {} }] }, DONO)
+    ).not.toThrow()
+    expect(extrairEventos({ entry: [{ id: DONO, changes: {} }] }, DONO)).toEqual([])
+  })
+
+  it('messaging que nao e array nao estoura', () => {
+    expect(() =>
+      extrairEventos({ entry: [{ id: DONO, messaging: 5 }] }, DONO)
+    ).not.toThrow()
+    expect(extrairEventos({ entry: [{ id: DONO, messaging: 5 }] }, DONO)).toEqual([])
+  })
+
+  it('item nulo dentro de messaging nao estoura', () => {
+    const corpo = { entry: [{ id: DONO, messaging: [null] }] }
+    expect(() => extrairEventos(corpo, DONO)).not.toThrow()
+    expect(extrairEventos(corpo, DONO)).toEqual([])
+  })
+
+  it('item nulo dentro de changes nao estoura', () => {
+    const corpo = { entry: [{ id: DONO, changes: [null] }] }
+    expect(() => extrairEventos(corpo, DONO)).not.toThrow()
+    expect(extrairEventos(corpo, DONO)).toEqual([])
   })
 
   it('varios eventos no mesmo corpo sao todos extraidos', () => {
@@ -4328,12 +4533,23 @@ export function extrairEventos(corpo: unknown, ownerIgId: string): EventoRecebid
   const eventos: EventoRecebido[] = []
 
   for (const bruto of raiz.entry) {
+    if (!bruto || typeof bruto !== 'object') continue
+
     const entrada = bruto as {
-      changes?: unknown[]
-      messaging?: unknown[]
+      changes?: unknown
+      messaging?: unknown
     }
 
-    for (const mudancaBruta of entrada.changes ?? []) {
+    // Array.isArray aqui, e não só `?? []`, porque um campo malformado
+    // (objeto, número, null dentro de um item que existe) não pode
+    // derrubar o `for` com "is not iterable" — um único evento ruim no
+    // lote não pode custar os outros.
+    const changes = Array.isArray(entrada.changes) ? entrada.changes : []
+    const messaging = Array.isArray(entrada.messaging) ? entrada.messaging : []
+
+    for (const mudancaBruta of changes) {
+      if (!mudancaBruta || typeof mudancaBruta !== 'object') continue
+
       const mudanca = mudancaBruta as {
         field?: string
         value?: {
@@ -4362,7 +4578,9 @@ export function extrairEventos(corpo: unknown, ownerIgId: string): EventoRecebid
       })
     }
 
-    for (const mensagemBruta of entrada.messaging ?? []) {
+    for (const mensagemBruta of messaging) {
+      if (!mensagemBruta || typeof mensagemBruta !== 'object') continue
+
       const m = mensagemBruta as {
         sender?: { id?: string }
         message?: {
@@ -4403,7 +4621,7 @@ export function extrairEventos(corpo: unknown, ownerIgId: string): EventoRecebid
 - [ ] **Step 4: Rodar o teste e confirmar que passa**
 
 Run: `npm test tests/webhook-parse.test.ts`
-Expected: PASS — 12 testes
+Expected: PASS — 22 testes
 
 - [ ] **Step 5: Implementar o endpoint do webhook**
 
@@ -4479,10 +4697,18 @@ async function processar(corpoCru: string): Promise<void> {
   const eventos = extrairEventos(JSON.parse(corpoCru), config.ig_user_id)
   if (eventos.length === 0) return
 
-  const { data } = await supabaseAdmin()
+  const { data, error: erroAutomacoes } = await supabaseAdmin()
     .from('automations')
     .select('*')
     .eq('is_active', true)
+
+  // Sem isso, um soluço de conexão faz automacoes virar [], todo evento do
+  // lote é roteado para "ignore", a linha em events já foi inserida com
+  // sucesso mais abaixo, e o endpoint devolve 200 — a Meta nunca reentrega
+  // um evento que na prática nunca foi analisado de verdade.
+  if (erroAutomacoes) {
+    throw new Error(`Falha ao buscar automações ativas: ${erroAutomacoes.message}`)
+  }
 
   const automacoes = (data ?? []).map(paraAutomacaoRoteador)
   let algoEnfileirado = false
@@ -4497,10 +4723,25 @@ async function processar(corpoCru: string): Promise<void> {
       raw: evento as unknown as Record<string, unknown>,
     })
 
-    if (erroEvento) continue // duplicado
+    if (erroEvento) {
+      // 23505 = já existe: evento duplicado, ignora silenciosamente.
+      // Qualquer outro código é falha real — não pode ser confundido com
+      // duplicata, senão um erro de conexão apaga o evento em silêncio.
+      if (erroEvento.code === '23505') continue
+      console.error('[webhook] falha ao gravar evento:', erroEvento.message)
+      continue
+    }
 
-    const enfileirou = await tratarEvento(evento, automacoes, config)
-    algoEnfileirado = algoEnfileirado || enfileirou
+    // Um evento com defeito não pode derrubar os outros do mesmo lote: a
+    // Meta manda vários por payload, e cada um já foi gravado em events
+    // acima — se um throw escapasse daqui, os eventos seguintes nunca
+    // seriam processados nem os já enfileirados disparariam a drenagem.
+    try {
+      const enfileirou = await tratarEvento(evento, automacoes, config)
+      algoEnfileirado = algoEnfileirado || enfileirou
+    } catch (erro) {
+      console.error('[webhook] falha ao tratar evento:', (erro as Error).message)
+    }
   }
 
   // Dispara a drenagem já, para o envio parecer instantâneo. A trava
@@ -4520,7 +4761,25 @@ async function tratarEvento(
   automacoes: AutomationForRouting[],
   config: { ig_user_id: string | null; access_token: string | null }
 ): Promise<boolean> {
-  const contatoExistente = await buscarContato(evento.fromIgId)
+  let contatoExistente = await buscarContato(evento.fromIgId)
+
+  // Mensagem da pessoa abre a janela de 24h, mesmo quando o texto não casa
+  // nenhuma automação — a Meta considera a janela aberta por QUALQUER
+  // mensagem recebida, não só pelas que disparam alguma automação.
+  // Comentário não abre: a Meta trata comentário e conversa como coisas
+  // separadas.
+  //
+  // Precisa existir uma linha de contato para a atualização ter efeito —
+  // por isso garantimos o contato aqui (mesmo que nada acabe casando) em
+  // vez de só criá-lo lá embaixo no caminho de enfileiramento. Sem isso, a
+  // primeira mensagem de alguém que já bate uma automação registraria
+  // last_reply_at ANTES de o contato existir (UPDATE em zero linhas, sem
+  // efeito), e o próprio envio que essa mensagem dispara veria a janela
+  // fechada.
+  if (evento.tipo === 'message') {
+    contatoExistente ??= await garantirContato(evento.fromIgId, null)
+    await registrarRespostaDaPessoa(evento.fromIgId)
+  }
 
   const resultado =
     evento.tipo === 'comment'
@@ -4553,16 +4812,12 @@ async function tratarEvento(
 
   if (resultado.action === 'ignore') return false
 
-  const contato = await garantirContato(
-    evento.fromIgId,
-    evento.tipo === 'comment' ? evento.fromUsername : null
-  )
-
-  // Mensagem da pessoa abre a janela de 24h. Comentário não abre — a Meta
-  // trata comentário e conversa como coisas separadas.
-  if (evento.tipo === 'message') {
-    await registrarRespostaDaPessoa(evento.fromIgId)
-  }
+  const contato =
+    contatoExistente ??
+    (await garantirContato(
+      evento.fromIgId,
+      evento.tipo === 'comment' ? evento.fromUsername : null
+    ))
 
   if (!contato.username && config.access_token) {
     await completarUsernameFaltante(contato.id, evento.fromIgId, config.access_token)
@@ -4623,7 +4878,9 @@ O corpo do commit deve registrar: valida o HMAC contra o corpo cru antes de qual
 - Consumes: `getEnv()` (Task 2), `trocarCodigoPorTokenCurto`/`trocarPorTokenLongo`/`buscarPerfil`/`assinarWebhooks` (Task 9), `gravarConfig` (Task 11)
 - Produces de `lib/oauth.ts`:
   - `SCOPES: string[]`
-  - `urlDeAutorizacao(appId: string, redirectUri: string): string`
+  - `COOKIE_STATE: string` — nome do cookie que guarda o `state` do OAuth
+  - `gerarState(): string` — token aleatório para proteção CSRF do fluxo OAuth
+  - `urlDeAutorizacao(appId: string, redirectUri: string, state: string): string`
   - `redirectUriDe(appUrl: string): string`
   - `expiraEm(segundos: number, agora: Date): string` — ISO da data de expiração
 
@@ -4633,7 +4890,7 @@ Criar `tests/oauth.test.ts`:
 
 ```typescript
 import { describe, it, expect } from 'vitest'
-import { SCOPES, urlDeAutorizacao, redirectUriDe, expiraEm } from '@/lib/oauth'
+import { SCOPES, gerarState, urlDeAutorizacao, redirectUriDe, expiraEm } from '@/lib/oauth'
 
 describe('redirectUriDe', () => {
   it('monta o caminho do callback', () => {
@@ -4643,8 +4900,19 @@ describe('redirectUriDe', () => {
   })
 })
 
+describe('gerarState', () => {
+  it('gera strings aleatorias e nao vazias', () => {
+    const a = gerarState()
+    const b = gerarState()
+    expect(a).not.toBe(b)
+    expect(a.length).toBeGreaterThan(16)
+  })
+})
+
 describe('urlDeAutorizacao', () => {
-  const url = new URL(urlDeAutorizacao('123', 'https://app.vercel.app/api/oauth/callback'))
+  const url = new URL(
+    urlDeAutorizacao('123', 'https://app.vercel.app/api/oauth/callback', 'estado-abc')
+  )
 
   it('aponta para o host do Instagram, nao do Facebook', () => {
     expect(url.host).toBe('www.instagram.com')
@@ -4666,6 +4934,10 @@ describe('urlDeAutorizacao', () => {
 
   it('pede response_type code', () => {
     expect(url.searchParams.get('response_type')).toBe('code')
+  })
+
+  it('inclui o state recebido', () => {
+    expect(url.searchParams.get('state')).toBe('estado-abc')
   })
 })
 
@@ -4722,33 +4994,101 @@ export function expiraEm(segundos: number, agora: Date): string {
 - [ ] **Step 4: Rodar o teste e confirmar que passa**
 
 Run: `npm test tests/oauth.test.ts`
-Expected: PASS — 6 testes
+Expected: PASS — 7 testes
+
+- [ ] **Step 4.1: Adicionar `gerarState` e o `state` na URL de autorização**
+
+Sem `state`, o callback aceita qualquer `code` de qualquer origem — um
+terceiro pode chamar `/api/oauth/callback` com um `code` da própria conta
+dele e sobrescrever a linha de `config` (token, `ig_user_id`, perfil),
+sequestrando a conexão do app. `state` é um valor aleatório de uso único
+que o app gera, guarda num cookie ao iniciar o login, e confere de volta
+no callback.
+
+Editar `lib/oauth.ts` — adicionar o import de `randomBytes`, a constante
+`COOKIE_STATE`, a função `gerarState`, e o parâmetro `state` em
+`urlDeAutorizacao`:
+
+```typescript
+import { randomBytes } from 'node:crypto'
+
+export const COOKIE_STATE = 'ig_oauth_state'
+
+export function gerarState(): string {
+  return randomBytes(16).toString('hex')
+}
+
+export function redirectUriDe(appUrl: string): string {
+  return `${appUrl}/api/oauth/callback`
+}
+
+/**
+ * Autorização vai para www.instagram.com, não para o Facebook.
+ * O client_id é o ID do app do INSTAGRAM (não o do app do Facebook), e o
+ * redirect URI precisa estar cadastrado em Casos de uso > API do Instagram
+ * > Personalizar > "Configurar o login da empresa no Instagram" — não em
+ * "Login do Facebook para Empresas", que é produto diferente.
+ */
+export function urlDeAutorizacao(appId: string, redirectUri: string, state: string): string {
+  const params = new URLSearchParams({
+    client_id: appId,
+    redirect_uri: redirectUri,
+    response_type: 'code',
+    scope: SCOPES.join(','),
+    state,
+  })
+
+  return `https://www.instagram.com/oauth/authorize?${params}`
+}
+```
+
+Run: `npm test tests/oauth.test.ts`
+Expected: PASS — 8 testes
 
 - [ ] **Step 5: Criar o endpoint que inicia o login**
 
-Criar `app/api/oauth/iniciar/route.ts`:
+Criar `app/api/oauth/iniciar/route.ts`. Gera o `state`, guarda num cookie
+`httpOnly` (o JS do navegador nunca precisa ler esse valor — só o próprio
+servidor, no callback) restrito ao caminho `/api/oauth`, e manda para o
+Instagram:
 
 ```typescript
+import { cookies } from 'next/headers'
 import { redirect } from 'next/navigation'
 import { getEnv } from '@/lib/env'
-import { redirectUriDe, urlDeAutorizacao } from '@/lib/oauth'
+import { COOKIE_STATE, gerarState, redirectUriDe, urlDeAutorizacao } from '@/lib/oauth'
 
 export const dynamic = 'force-dynamic'
 
 export async function GET() {
   const env = getEnv()
-  redirect(urlDeAutorizacao(env.IG_APP_ID, redirectUriDe(env.APP_URL)))
+  const state = gerarState()
+
+  const jar = await cookies()
+  jar.set(COOKIE_STATE, state, {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'lax',
+    maxAge: 600,
+    path: '/api/oauth',
+  })
+
+  redirect(urlDeAutorizacao(env.IG_APP_ID, redirectUriDe(env.APP_URL), state))
 }
 ```
 
 - [ ] **Step 6: Criar o callback**
 
-Criar `app/api/oauth/callback/route.ts`:
+Criar `app/api/oauth/callback/route.ts`. O `state` é conferido logo após o
+erro do provedor (uma negação do próprio usuário não é um ataque — nada de
+sensível acontece até a troca do `code`) e antes de qualquer troca de
+token:
 
 ```typescript
 import { NextResponse } from 'next/server'
+import { cookies } from 'next/headers'
 import { getEnv } from '@/lib/env'
-import { expiraEm, redirectUriDe } from '@/lib/oauth'
+import { COOKIE_STATE, expiraEm, redirectUriDe } from '@/lib/oauth'
 import {
   assinarWebhooks,
   buscarPerfil,
@@ -4763,9 +5103,26 @@ export async function GET(request: Request) {
   const env = getEnv()
   const params = new URL(request.url).searchParams
 
+  const jar = await cookies()
+  const stateEsperado = jar.get(COOKIE_STATE)?.value
+  // O cookie foi gravado com path '/api/oauth' (Step 5) — o delete precisa
+  // repetir o mesmo path, senão o Set-Cookie de expiração sai com path '/'
+  // (comportamento padrão do Next) e não bate com o cookie original: o
+  // navegador mantém as duas versões e o state continua reutilizável até
+  // o maxAge expirar, quebrando a garantia de uso único.
+  jar.delete({ name: COOKIE_STATE, path: '/api/oauth' })
+
   const erroDoInstagram = params.get('error_description') ?? params.get('error')
   if (erroDoInstagram) {
     return paraPainelComErro(env.APP_URL, erroDoInstagram)
+  }
+
+  const stateRecebido = params.get('state')
+  if (!stateEsperado || stateRecebido !== stateEsperado) {
+    return paraPainelComErro(
+      env.APP_URL,
+      'Sessão de conexão expirada ou inválida. Tente conectar novamente.'
+    )
   }
 
   const code = params.get('code')
@@ -4815,6 +5172,108 @@ function paraPainelComErro(appUrl: string, mensagem: string) {
 }
 ```
 
+- [ ] **Step 6.1: Testar a proteção de `state` no callback**
+
+Criar `tests/oauth-callback-route.test.ts` — cobre o caminho que os testes
+de `lib/oauth.ts` não alcançam: o wiring do cookie dentro do route handler.
+
+```typescript
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+
+// O mock reproduz a regra real de cookies que causou o bug desta tarefa:
+// um Set-Cookie de expiração só remove o cookie se o path bater EXATAMENTE
+// com o path usado no set original. path '/' (o default do Next quando
+// delete(nome) é chamado sem opções) nunca remove um cookie gravado com
+// path '/api/oauth' — por isso o teste abaixo pega a regressão de path
+// que um mock ingênuo (delete por nome, ignorando path) deixaria passar.
+const cookieStore = new Map<string, { value: string; path: string }>()
+
+vi.mock('next/headers', () => ({
+  cookies: vi.fn(async () => ({
+    get: (nome: string) =>
+      cookieStore.has(nome) ? { value: cookieStore.get(nome)!.value } : undefined,
+    set: (nome: string, valor: string, opcoes?: { path?: string }) =>
+      cookieStore.set(nome, { value: valor, path: opcoes?.path ?? '/' }),
+    delete: (nomeOuOpcoes: string | { name: string; path?: string }) => {
+      const nome = typeof nomeOuOpcoes === 'string' ? nomeOuOpcoes : nomeOuOpcoes.name
+      const pathDoDelete = typeof nomeOuOpcoes === 'string' ? '/' : (nomeOuOpcoes.path ?? '/')
+      const atual = cookieStore.get(nome)
+      if (atual && atual.path === pathDoDelete) cookieStore.delete(nome)
+    },
+  })),
+}))
+
+vi.mock('@/lib/instagram', () => ({
+  trocarCodigoPorTokenCurto: vi.fn(),
+  trocarPorTokenLongo: vi.fn(),
+  buscarPerfil: vi.fn(),
+  assinarWebhooks: vi.fn(),
+}))
+
+vi.mock('@/lib/config', () => ({ gravarConfig: vi.fn() }))
+
+import { GET } from '@/app/api/oauth/callback/route'
+import { trocarCodigoPorTokenCurto } from '@/lib/instagram'
+import { COOKIE_STATE } from '@/lib/oauth'
+
+const ORIGINAL_ENV = process.env
+
+beforeEach(() => {
+  cookieStore.clear()
+  process.env = {
+    ...ORIGINAL_ENV,
+    SUPABASE_URL: 'https://exemplo.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'chave',
+    IG_APP_ID: 'app-id',
+    IG_APP_SECRET: 'app-secret',
+    WEBHOOK_VERIFY_TOKEN: 'verify',
+    CRON_SECRET: 'segredo',
+    PANEL_USER: 'user',
+    PANEL_PASSWORD: 'senha',
+    APP_URL: 'http://localhost:3000',
+  }
+  vi.mocked(trocarCodigoPorTokenCurto).mockReset()
+})
+
+function requisicao(query: string) {
+  return new Request(`http://localhost:3000/api/oauth/callback${query}`)
+}
+
+describe('GET /api/oauth/callback — protecao de state', () => {
+  it('rejeita quando nao ha cookie de state', async () => {
+    const r = await GET(requisicao('?code=abc&state=qualquer'))
+    expect(r.status).toBe(307)
+    expect(r.headers.get('location')).toContain('/?erro=')
+    expect(trocarCodigoPorTokenCurto).not.toHaveBeenCalled()
+  })
+
+  it('rejeita quando o state da URL nao bate com o cookie', async () => {
+    cookieStore.set(COOKIE_STATE, { value: 'state-correto', path: '/api/oauth' })
+    const r = await GET(requisicao('?code=abc&state=state-forjado'))
+    expect(r.status).toBe(307)
+    expect(r.headers.get('location')).toContain('/?erro=')
+    expect(trocarCodigoPorTokenCurto).not.toHaveBeenCalled()
+  })
+
+  it('segue a troca quando o state bate', async () => {
+    cookieStore.set(COOKIE_STATE, { value: 'state-correto', path: '/api/oauth' })
+    vi.mocked(trocarCodigoPorTokenCurto).mockRejectedValue(new Error('parar aqui'))
+    await GET(requisicao('?code=abc&state=state-correto'))
+    expect(trocarCodigoPorTokenCurto).toHaveBeenCalledTimes(1)
+  })
+
+  it('consome o cookie mesmo quando o state e valido (uso unico)', async () => {
+    cookieStore.set(COOKIE_STATE, { value: 'state-correto', path: '/api/oauth' })
+    vi.mocked(trocarCodigoPorTokenCurto).mockRejectedValue(new Error('parar aqui'))
+    await GET(requisicao('?code=abc&state=state-correto'))
+    expect(cookieStore.has(COOKIE_STATE)).toBe(false)
+  })
+})
+```
+
+Run: `npm test tests/oauth-callback-route.test.ts`
+Expected: PASS — 4 testes
+
 - [ ] **Step 7: Confirmar que compila**
 
 Run: `npx tsc --noEmit`
@@ -4823,11 +5282,11 @@ Expected: sem erros
 - [ ] **Step 8: Commit**
 
 ```bash
-git add lib/oauth.ts app/api/oauth tests/oauth.test.ts
-git commit -m "Adiciona login do Instagram com troca e assinatura de webhooks"
+git add lib/oauth.ts app/api/oauth tests/oauth.test.ts tests/oauth-callback-route.test.ts
+git commit -m "Adiciona login do Instagram com troca, assinatura de webhooks e protecao de state"
 ```
 
-O corpo do commit deve registrar: a autorização vai para `www.instagram.com` e o `client_id` é o do app do Instagram, não o do Facebook; o fluxo completo é código → token curto → token longo de 60 dias → perfil → gravar → assinar webhooks; assinar os webhooks no callback é o que faz os eventos começarem a chegar (sem isso o app fica conectado mas nunca recebe nada); qualquer falha volta para o painel com a mensagem em vez de mostrar tela de erro do Next.
+O corpo do commit deve registrar: a autorização vai para `www.instagram.com` e o `client_id` é o do app do Instagram, não o do Facebook; o fluxo completo é código → token curto → token longo de 60 dias → perfil → gravar → assinar webhooks; assinar os webhooks no callback é o que faz os eventos começarem a chegar (sem isso o app fica conectado mas nunca recebe nada); qualquer falha volta para o painel com a mensagem em vez de mostrar tela de erro do Next; `state` gerado em `/api/oauth/iniciar` e guardado em cookie httpOnly de uso único é a proteção contra um terceiro forjar o callback com o próprio `code` dele e sequestrar a conexão gravada em `config`.
 
 ---
 
@@ -4972,7 +5431,13 @@ export function credencialValida(
   const recebidoUsuario = decodificado.slice(0, separador)
   const recebidaSenha = decodificado.slice(separador + 1)
 
-  return comparaSeguro(recebidoUsuario, usuario) && comparaSeguro(recebidaSenha, senha)
+  // As duas comparações rodam sempre, mesmo quando o usuário já está
+  // errado — combinar com && direto no retorno faria o tempo de resposta
+  // vazar se o usuário informado bateu antes mesmo de olhar a senha.
+  const usuarioOk = comparaSeguro(recebidoUsuario, usuario)
+  const senhaOk = comparaSeguro(recebidaSenha, senha)
+
+  return usuarioOk && senhaOk
 }
 
 /**
@@ -5009,10 +5474,18 @@ export function proxy(request: NextRequest) {
 
   if (ehRotaPublica(pathname)) return NextResponse.next()
 
-  const usuario = process.env.PANEL_USER ?? ''
-  const senha = process.env.PANEL_PASSWORD ?? ''
+  const usuario = process.env.PANEL_USER
+  const senha = process.env.PANEL_PASSWORD
 
-  if (credencialValida(request.headers.get('authorization'), usuario, senha)) {
+  // Sem usuario/senha configurados, credencialValida('', '') aceitaria um
+  // header Basic cujo payload decodifica para ":" (usuario e senha vazios)
+  // — o painel ficaria aberto para qualquer um que soubesse mandar esse
+  // header. Falha fechado: env ausente é acesso negado, nunca liberado.
+  if (
+    usuario &&
+    senha &&
+    credencialValida(request.headers.get('authorization'), usuario, senha)
+  ) {
     return NextResponse.next()
   }
 
@@ -5028,6 +5501,64 @@ export const config = {
   matcher: ['/((?!_next/static|_next/image|favicon.ico).*)'],
 }
 ```
+
+- [ ] **Step 5.1: Testar que env ausente falha fechado**
+
+Criar `tests/proxy.test.ts` — cobre o caminho que `tests/basic-auth.test.ts`
+não alcança: o wiring de `process.env` dentro do próprio `proxy.ts`.
+
+```typescript
+import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { NextRequest } from 'next/server'
+import { proxy } from '@/proxy'
+
+const ORIGINAL_ENV = process.env
+
+afterEach(() => {
+  process.env = ORIGINAL_ENV
+})
+
+function requisicao(pathname: string, headers: Record<string, string> = {}) {
+  return new NextRequest(`http://localhost:3000${pathname}`, { headers })
+}
+
+describe('proxy — PANEL_USER/PANEL_PASSWORD ausentes falha fechado', () => {
+  beforeEach(() => {
+    process.env = { ...ORIGINAL_ENV, PANEL_USER: '', PANEL_PASSWORD: '' }
+  })
+
+  it('nao aceita usuario e senha vazios mesmo com header Basic ":"', () => {
+    const header = 'Basic ' + Buffer.from(':').toString('base64')
+    const r = proxy(requisicao('/', { authorization: header }))
+    expect(r.status).toBe(401)
+  })
+
+  it('rota publica continua liberada mesmo sem env configurado', () => {
+    const r = proxy(requisicao('/api/webhook'))
+    expect(r.status).not.toBe(401)
+  })
+})
+
+describe('proxy — credencial correta com env configurado', () => {
+  beforeEach(() => {
+    process.env = { ...ORIGINAL_ENV, PANEL_USER: 'dono', PANEL_PASSWORD: 'senha123' }
+  })
+
+  it('libera com a senha certa', () => {
+    const header = 'Basic ' + Buffer.from('dono:senha123').toString('base64')
+    const r = proxy(requisicao('/', { authorization: header }))
+    expect(r.status).not.toBe(401)
+  })
+
+  it('bloqueia sem header', () => {
+    const r = proxy(requisicao('/'))
+    expect(r.status).toBe(401)
+  })
+})
+```
+
+Run: `npm test tests/proxy.test.ts`
+Expected: PASS — 4 testes
 
 - [ ] **Step 6: Verificar na prática**
 
@@ -5047,11 +5578,11 @@ Expected: `401` no painel sem senha, `200` com senha, `403` no webhook (passou a
 - [ ] **Step 7: Commit**
 
 ```bash
-git add proxy.ts lib/basic-auth.ts tests/basic-auth.test.ts
+git add proxy.ts lib/basic-auth.ts tests/basic-auth.test.ts tests/proxy.test.ts
 git commit -m "Adiciona Basic Auth no painel com lista de excecoes"
 ```
 
-O corpo do commit deve registrar: no Next 16 o arquivo é `proxy.ts` e não `middleware.ts`; a lista de exceções cobre webhook, drenagem, crons, callback do OAuth e as duas páginas públicas exigidas pela Meta — bloquear qualquer uma delas faz o app parecer morto sem nenhum sinal de erro; a comparação é em tempo constante e implementada sem o módulo `crypto` porque o proxy roda em runtime restrito; o teste garante que rota parecida (`/privacidade-falsa`) não é liberada por engano.
+O corpo do commit deve registrar: no Next 16 o arquivo é `proxy.ts` e não `middleware.ts`; a lista de exceções cobre webhook, drenagem, crons, callback do OAuth e as duas páginas públicas exigidas pela Meta — bloquear qualquer uma delas faz o app parecer morto sem nenhum sinal de erro; a comparação é em tempo constante e implementada sem o módulo `crypto` porque o proxy roda em runtime restrito; o teste garante que rota parecida (`/privacidade-falsa`) não é liberada por engano; usuário e senha são comparados sem short-circuit para não vazar por timing qual dos dois errou primeiro; env ausente falha fechado em vez de aceitar credencial vazia.
 
 ---
 
@@ -5062,7 +5593,7 @@ O corpo do commit deve registrar: no Next 16 o arquivo é `proxy.ts` e não `mid
 - Test: `tests/token-refresh.test.ts`
 
 **Interfaces:**
-- Consumes: `renovarToken` (Task 9), `lerConfig`/`gravarConfig` (Task 11), `resgatarTravadas` (Task 10)
+- Consumes: `renovarToken` (Task 9), `lerConfig`/`gravarConfig` (Task 11, `ConfigApp` inclui `created_at: string`), `resgatarTravadas` (Task 10)
 - Produces de `lib/token.ts`:
   - `podeRenovar(tokenLastRefreshAt: string | null, criadoEm: string | null, agora: Date): boolean`
   - `precisaAvisar(tokenExpiresAt: string | null, tokenLastError: string | null, agora: Date): boolean`
@@ -5205,7 +5736,10 @@ export async function POST(request: Request) {
 
   const agora = new Date()
 
-  if (!podeRenovar(config.token_last_refresh_at, config.token_expires_at, agora)) {
+  // O fallback é a data de criação da LINHA de config (sempre existe desde
+  // a migration), não token_expires_at — esse é o vencimento do token, um
+  // instante no FUTURO, então usá-lo aqui inverteria a checagem.
+  if (!podeRenovar(config.token_last_refresh_at, config.created_at, agora)) {
     return NextResponse.json({ pulado: 'token tem menos de 24h de vida' })
   }
 
@@ -5523,6 +6057,2091 @@ git commit -m "Adiciona simulador de webhook assinado para verificacao local"
 ```
 
 O corpo do commit deve registrar: o simulador assina o corpo com o `IG_APP_SECRET` exatamente como a Meta faz, o que permite exercitar o caminho inteiro (assinatura, deduplicação, roteamento, fila, tentativa de envio) sem depender de alguém comentar; as verificações cobrem as travas de unicidade e o resgate de linha travada diretamente no banco, que é a única forma honesta de provar que funcionam.
+
+---
+
+## Task 18: Correções da revisão final da branch (ritmo/teto sob rajada + resiliência do webhook)
+
+A revisão ampla de toda a branch (depois das 17 tarefas, cada uma já aprovada em gate próprio) achou 1 problema Critical e 4 Important que só aparecem na COSTURA entre tarefas — nenhum gate por tarefa poderia ter visto isso sozinho. Uma segunda passada (revisão externa via CodeRabbit, triada linha a linha contra o código real) confirmou mais 3 problemas na mesma área e uma correção melhor para o mecanismo de dedupe do webhook — descrita abaixo já na versão final, substituindo a primeira ideia (que usava `delete()` da linha de evento; a nova versão usa uma coluna de status e nunca depende de um `delete()` ter sucesso).
+
+1. **Critical — rajada de comentários fura o ritmo e o teto de envio.** O webhook (Task 13) dispara uma drenagem (`after()`) a cada POST que enfileirou algo. Um post viral gera dezenas de POSTs por segundo → dezenas de execuções de `drenar` em paralelo. A trava atômica da fila (`FOR UPDATE SKIP LOCKED`) impede duas execuções de pegar a MESMA linha, mas não impede que enviem ao mesmo tempo: o ritmo de ~2/s (Task 12) é por invocação, e o teto de 200/h é lido uma vez no início de cada `drenar` — dez invocações concorrentes leem todas o mesmo número e todas concluem que há folga. Correção: trava de execução única para a drenagem, reaproveitando o padrão de "linha única" já usado na tabela `config`.
+2. **Important — `private_reply` não conta no teto de 200/h**, embora passe pela mesma API de mensagens que as DMs. `TIPOS_DE_MENSAGEM` foi criada com a semântica "respeita a janela de 24h" e reusada para uma pergunta diferente ("conta no teto"). Correção: lista separada para o teto.
+3. **Important — `dmsNaUltimaHora` falha aberto.** Se a contagem der erro no banco, o código de hoje devolve `0`, liberando o lote inteiro bem na hora em que o teto mais protege a conta. Correção: falhar fechado.
+4. **Important — bloqueio por teto consome o orçamento de 3 tentativas.** `claim_queue_batch` incrementa `attempts` em TODO claim, não só em falha. Reagendar por teto usando `reagendarTentativa` (que não muda `attempts`, mas o próximo claim incrementa de novo) faz uma linha bloqueada 3 vezes pelo teto perder o direito a qualquer tentativa real depois. Correção: um caminho de reagendamento específico para teto que devolve o `attempts` consumido pelo claim.
+5. **Important — decisão de produto sobre 500 vs 200 no webhook** (já decidida com o dono) — hoje o endpoint sempre responde 200, mesmo quando falha por infraestrutura nossa (não payload malformado), então a Meta nunca reentrega e o evento se perde de vez. Correção: distinguir infraestrutura de payload estranho, respondendo 500 só no primeiro caso.
+6. **Important (CodeRabbit) — o mecanismo de dedupe do webhook não distinguia "recebido" de "processado de verdade".** A primeira versão desta correção resolvia isso apagando a linha de `events` quando `tratarEvento` falhava — mas se o próprio `delete()` falhasse, a reentrega da Meta continuaria sendo descartada pelo `23505` como se já tivesse sido tratada, e não haveria como saber. Correção melhor, sem `delete()` nenhum: a tabela `events` ganha uma coluna `status` (`'recebido'` por padrão, `'processado'` só depois que o roteamento e o enfileiramento terminam de verdade). Ao colidir com `23505`, o código verifica o `status` da linha existente: `'processado'` é duplicata de verdade (ignora); `'recebido'` é uma tentativa anterior que não terminou (processa de novo, reaproveitando a mesma linha).
+7. **Important (CodeRabbit) — `enviarMensagem` podia ser chamada com `igsid: ''`** quando uma linha da fila (não `private_reply`) estava sem `contact_ig_id`, gerando uma chamada real à Meta com destinatário vazio em vez de falhar localmente — o mesmo padrão de proteção que já existe para `comment_id` ausente em `public_reply` não cobria este caminho.
+8. **Important (CodeRabbit) — comparação de segredos sem tempo constante.** `autorizado()` (drenagem) e a checagem inline de `CRON_SECRET` na manutenção e na renovação de token comparam o header com `!==`/`===` direto — o projeto já tem o padrão certo (`timingSafeEqual`) em `lib/signature.ts`; falta reusá-lo aqui.
+9. **Important (CodeRabbit) — falha em `podeEnviarLinha` (que chama `buscarContato`) crashava o lote inteiro.** Ao corrigir `buscarContato` para propagar erro de banco em vez de silenciá-lo como "contato não existe" (próxima seção), uma falha ali precisa ficar isolada à própria linha (reagendável), não propagar para fora do `for` e derrubar as linhas seguintes do mesmo lote.
+10. **Important (CodeRabbit) — falha ao GRAVAR que uma mensagem foi enviada era tratada como falha de ENVIO.** Se `enviar()` tem sucesso (a mensagem realmente chegou à pessoa) mas `marcarEnviada()` (um `UPDATE` no banco) falha, o código de hoje cai no mesmo `catch` que trata falha de envio — podendo reagendar ou marcar como falha uma linha que JÁ FOI ENVIADA DE VERDADE, arriscando reenviar a mesma mensagem para uma pessoa real na próxima rodada.
+
+**Files:**
+- Modify: `db/schema.sql`, `lib/queue.ts`, `lib/worker.ts`, `lib/signature.ts`, `app/api/queue/drain/route.ts`, `app/api/cron/manutencao/route.ts`, `app/api/cron/refresh-token/route.ts`, `app/api/webhook/route.ts`, `lib/contacts.ts`, `tests/worker.test.ts`, `tests/contacts.test.ts`
+- Create: `tests/webhook-route.test.ts`
+
+**Interfaces:**
+- Consumes: tudo das Tasks 10, 11, 12, 13 (mesmos módulos, sem mudança de assinatura pública exceto o exposto abaixo)
+- Produces novo de `lib/queue.ts`:
+  - `TIPOS_QUE_CONTAM_NO_TETO: QueueKind[]`
+  - `reagendarPorTeto(id: string, attempts: number): Promise<void>`
+  - `tentarTravarDrenagem(): Promise<boolean>`
+  - `destravarDrenagem(): Promise<void>`
+- Produces novo de `lib/signature.ts`:
+  - `compararConstante(recebido: string | null, esperado: string): boolean`
+- `DependenciasWorker` (lib/worker.ts) ganha o campo `reagendarPorTeto: (id: string, attempts: number) => Promise<void>`
+- `buscarContato` (lib/contacts.ts) agora pode REJEITAR a promise (antes só resolvia, nunca lançava)
+
+- [ ] **Step 1: Schema — trava de execução única da drenagem, status do evento, e endurecer TRAVA 2 e `claim_queue_batch`**
+
+Editar `db/schema.sql`. Quatro mudanças, todas idempotentes:
+
+**(a)** Adicionar a coluna `status` em `events`, logo depois de `decision`:
+
+```sql
+create table if not exists events (
+  id             uuid primary key default gen_random_uuid(),
+  external_id    text not null unique,
+  type           text not null check (type in ('comment', 'message', 'postback')),
+  contact_ig_id  text,
+  handled_by     text,
+  decision       text,
+  status         text not null default 'recebido'
+                   check (status in ('recebido', 'processado')),
+  raw            jsonb not null,
+  created_at     timestamptz not null default now()
+);
+```
+
+Se a tabela já existir de uma aplicação anterior do schema (ambiente já usado), adicionar via migration idempotente logo depois da definição da tabela:
+
+```sql
+alter table events add column if not exists status text not null default 'recebido';
+alter table events drop constraint if exists events_status_check;
+alter table events add constraint events_status_check check (status in ('recebido', 'processado'));
+```
+
+**(b)** Endurecer a TRAVA 2 — hoje o índice único de "uma DM por pessoa por post por automação" só cobre `media_id` com `COALESCE`; `automation_id` e `contact_ig_id` nulos não colidem entre si (Postgres nunca considera dois `NULL` iguais num índice único). Na prática o roteador sempre preenche os dois para `private_reply` (vem de comentário, que sempre tem `from.id`, e a automação sempre tem `id`), mas o schema não OBRIGA isso — adicionar um `check` explícito que documenta e garante a invariante:
+
+```sql
+alter table queue drop constraint if exists queue_private_reply_precisa_automacao_e_contato;
+alter table queue add constraint queue_private_reply_precisa_automacao_e_contato
+  check (kind <> 'private_reply' or (automation_id is not null and contact_ig_id is not null));
+```
+
+**(c)** Endurecer `claim_queue_batch` contra um `p_limit` nulo ou fora de faixa (defesa em profundidade — hoje nada no código chama com valor inválido, mas a função é uma RPC exposta e não custa nada):
+
+```sql
+create or replace function claim_queue_batch(p_limit integer)
+returns setof queue
+language sql
+as $$
+  update queue
+     set status = 'sending',
+         claimed_at = now(),
+         attempts = attempts + 1
+   where id in (
+     select id
+       from queue
+      where status = 'pending'
+        and (scheduled_for is null or scheduled_for <= now())
+      order by created_at
+      limit least(greatest(coalesce(p_limit, 10), 1), 100)
+      for update skip locked
+   )
+  returning *;
+$$;
+```
+
+**(d)** Trava de execução única da drenagem (depois de `reclaim_stale_queue`, antes do bloco de RLS):
+
+```sql
+alter table config add column if not exists drain_locked_at timestamptz;
+
+-- ============================================================
+-- TRAVA 7: execução única da drenagem
+-- O webhook dispara drenagem a cada evento enfileirado, além do cron de
+-- minuto — sem isto, um post viral gera dezenas de drenagens concorrentes
+-- que juntas furam o ritmo de ~2/s e o teto de 200/h (cada uma lê o teto
+-- sozinha, sem saber das outras). p_stale_after_seconds destrava sozinho
+-- se uma execução morrer sem liberar (a Vercel corta em 10s).
+-- ============================================================
+create or replace function try_lock_drain(p_stale_after_seconds integer)
+returns boolean
+language sql
+as $$
+  update config
+     set drain_locked_at = now()
+   where id = true
+     and (drain_locked_at is null
+          or drain_locked_at < now() - make_interval(secs => p_stale_after_seconds))
+  returning true;
+$$;
+
+create or replace function unlock_drain()
+returns void
+language sql
+as $$
+  update config set drain_locked_at = null where id = true;
+$$;
+```
+
+Rodar tudo no SQL Editor do Supabase (idempotente, pode rodar de novo sem erro).
+
+- [ ] **Step 2: `lib/signature.ts` — comparação em tempo constante reutilizável**
+
+Editar `lib/signature.ts`. Extrair a comparação já usada em `verificarAssinatura` para uma função reutilizável por qualquer segredo simples (não só o HMAC do webhook):
+
+```typescript
+import { createHmac, timingSafeEqual } from 'node:crypto'
+
+export function assinar(corpoCru: string, appSecret: string): string {
+  const hex = createHmac('sha256', appSecret).update(corpoCru, 'utf8').digest('hex')
+  return `sha256=${hex}`
+}
+
+/**
+ * Compara um valor recebido (ex: header Authorization) contra o esperado
+ * em tempo constante — para que o tempo de resposta não revele quantos
+ * caracteres iniciais um atacante acertou. Reutilizada por qualquer rota
+ * que valida um segredo simples (CRON_SECRET), não só a assinatura HMAC
+ * do webhook.
+ */
+export function compararConstante(recebido: string | null, esperado: string): boolean {
+  if (!recebido) return false
+
+  const a = Buffer.from(recebido, 'utf8')
+  const b = Buffer.from(esperado, 'utf8')
+
+  if (a.length !== b.length) return false
+
+  return timingSafeEqual(a, b)
+}
+
+/**
+ * Valida o X-Hub-Signature-256 contra o corpo CRU da requisição.
+ *
+ * O corpo precisa ser exatamente os bytes recebidos: qualquer
+ * reserialização (JSON.parse seguido de JSON.stringify) muda o resultado
+ * e faz todo evento legítimo ser rejeitado.
+ */
+export function verificarAssinatura(
+  corpoCru: string,
+  header: string | null,
+  appSecret: string
+): boolean {
+  if (!header?.startsWith('sha256=')) return false
+
+  const recebida = header.slice('sha256='.length)
+  if (!recebida) return false
+
+  const esperada = assinar(corpoCru, appSecret).slice('sha256='.length)
+
+  // Comparamos as strings hex como bytes utf8, não como hex decodificado:
+  // Buffer.from('zz…', 'hex') devolve buffer curto em silêncio e o
+  // timingSafeEqual estouraria com tamanhos diferentes.
+  return compararConstante(recebida, esperada)
+}
+```
+
+- [ ] **Step 3: Testar `compararConstante`**
+
+Adicionar a `tests/signature.test.ts` (arquivo já existe da Task 6):
+
+```typescript
+describe('compararConstante', () => {
+  it('aceita quando os valores batem', () => {
+    expect(compararConstante('segredo-123', 'segredo-123')).toBe(true)
+  })
+
+  it('recusa quando os valores nao batem', () => {
+    expect(compararConstante('segredo-errado', 'segredo-123')).toBe(false)
+  })
+
+  it('recusa quando recebido e nulo', () => {
+    expect(compararConstante(null, 'segredo-123')).toBe(false)
+  })
+
+  it('recusa comprimentos diferentes sem estourar', () => {
+    expect(() => compararConstante('curto', 'um-valor-bem-mais-longo')).not.toThrow()
+    expect(compararConstante('curto', 'um-valor-bem-mais-longo')).toBe(false)
+  })
+})
+```
+
+Atualizar o import no topo do arquivo para incluir `compararConstante` junto de `assinar`/`verificarAssinatura`.
+
+Run: `npm test tests/signature.test.ts`
+Expected: PASS — 4 testes novos
+
+- [ ] **Step 4: `lib/queue.ts` — teto separado, falha fechada, reagendamento sem gastar tentativa, trava de drenagem**
+
+Editar `lib/queue.ts`:
+
+```typescript
+/**
+ * Tipos que contam no teto de mensagens/hora. Diferente de
+ * TIPOS_DE_MENSAGEM (que é sobre a janela de 24h): private_reply não tem
+ * janela de 24h, mas passa pela mesma API de mensagens da Meta e conta
+ * nos limites de mensageria como qualquer DM.
+ */
+export const TIPOS_QUE_CONTAM_NO_TETO: QueueKind[] = [...TIPOS_DE_MENSAGEM, 'private_reply']
+```
+
+(colocar logo depois da declaração de `TIPOS_DE_MENSAGEM`)
+
+Substituir `dmsNaUltimaHora` por:
+
+```typescript
+export async function dmsNaUltimaHora(): Promise<number> {
+  const desde = new Date(Date.now() - 60 * 60 * 1000).toISOString()
+
+  const { count, error } = await supabaseAdmin()
+    .from('queue')
+    .select('id', { count: 'exact', head: true })
+    .eq('status', 'sent')
+    .gte('sent_at', desde)
+    .in('kind', TIPOS_QUE_CONTAM_NO_TETO)
+
+  // Falha ao contar não pode virar "zero enviadas": isso liberaria o teto
+  // por engano bem na hora em que ele mais protege a conta contra
+  // restrição da Meta. Falha fechado.
+  if (error) return TETO_DMS_POR_HORA
+
+  return count ?? 0
+}
+
+/**
+ * Reagendamento específico para bloqueio por teto — diferente de
+ * reagendarTentativa, que é para FALHA de envio. claim_queue_batch
+ * incrementa attempts em todo claim, então uma linha bloqueada pelo teto
+ * já "gastou" uma tentativa sem nunca ter sido enviada; sem devolver isso,
+ * 3 bloqueios por teto esgotam o orçamento de retentativas de verdade.
+ * Também não grava `error`: a linha não falhou, só esperou a vez.
+ */
+export async function reagendarPorTeto(id: string, attempts: number): Promise<void> {
+  const quando = new Date(Date.now() + 2 * 60_000)
+
+  await supabaseAdmin()
+    .from('queue')
+    .update({
+      status: 'pending',
+      claimed_at: null,
+      attempts: Math.max(0, attempts - 1),
+      scheduled_for: quando.toISOString(),
+    })
+    .eq('id', id)
+}
+
+/**
+ * Trava de execução única: só uma drenagem roda por vez, mesmo que o cron
+ * de minuto e o after() do webhook disparem ao mesmo tempo. 180s de folga
+ * é generoso perto do corte de 10s da Vercel — se uma execução morrer sem
+ * chamar destravarDrenagem, a próxima destrava sozinha depois disso.
+ */
+export async function tentarTravarDrenagem(): Promise<boolean> {
+  const { data, error } = await supabaseAdmin().rpc('try_lock_drain', {
+    p_stale_after_seconds: 180,
+  })
+
+  if (error) throw new Error(`Falha ao tentar travar a drenagem: ${error.message}`)
+
+  return data === true
+}
+
+export async function destravarDrenagem(): Promise<void> {
+  const { error } = await supabaseAdmin().rpc('unlock_drain')
+  if (error) throw new Error(`Falha ao destravar a drenagem: ${error.message}`)
+}
+```
+
+- [ ] **Step 5: `lib/worker.ts` — nova lista de teto, reagendamento sem gastar tentativa, isolar falha de `podeEnviarLinha`, e não confundir falha de registro com falha de envio**
+
+Substituir o arquivo inteiro por:
+
+```typescript
+import { ErroInstagram } from './instagram'
+import {
+  MAX_TENTATIVAS,
+  TETO_DMS_POR_HORA,
+  TIPOS_QUE_CONTAM_NO_TETO,
+  type LinhaFila,
+} from './queue'
+
+export interface DependenciasWorker {
+  travarLote: (limite: number) => Promise<LinhaFila[]>
+  podeEnviarLinha: (
+    linha: LinhaFila,
+    agora: Date
+  ) => Promise<{ ok: true } | { ok: false; motivo: string }>
+  enviar: (linha: LinhaFila) => Promise<void>
+  marcarEnviada: (id: string) => Promise<void>
+  marcarPulada: (id: string, motivo: string) => Promise<void>
+  marcarFalha: (id: string, erro: string) => Promise<void>
+  reagendarTentativa: (id: string, erro: string, attempts: number) => Promise<void>
+  reagendarPorTeto: (id: string, attempts: number) => Promise<void>
+  dmsNaUltimaHora: () => Promise<number>
+  resgatarTravadas: () => Promise<number>
+  esperar: (ms: number) => Promise<void>
+  agora: () => Date
+}
+
+export interface ResumoDrenagem {
+  enviadas: number
+  puladas: number
+  falhas: number
+  reagendadas: number
+  resgatadas: number
+  travadoPorTeto: boolean
+}
+
+/** ~2 envios por segundo. */
+const INTERVALO_MS = 500
+
+/**
+ * Lote pequeno de propósito: a Vercel corta a execução em 10 segundos, e
+ * com 500ms entre envios um lote de 10 leva ~5s, deixando folga para as
+ * idas ao banco. O que não couber fica para a rodada do minuto seguinte.
+ */
+const LOTE_PADRAO = 10
+
+function classificarErro(erro: unknown): { mensagem: string; permanente: boolean } {
+  const mensagem = erro instanceof Error ? erro.message : String(erro)
+  const permanente = erro instanceof ErroInstagram ? erro.permanente : true
+  return { mensagem, permanente }
+}
+
+export async function drenar(
+  deps: DependenciasWorker,
+  limite = LOTE_PADRAO
+): Promise<ResumoDrenagem> {
+  const resumo: ResumoDrenagem = {
+    enviadas: 0,
+    puladas: 0,
+    falhas: 0,
+    reagendadas: 0,
+    resgatadas: 0,
+    travadoPorTeto: false,
+  }
+
+  // Antes de qualquer coisa: devolver à fila o que ficou com dono fantasma.
+  resumo.resgatadas = await deps.resgatarTravadas()
+
+  const linhas = await deps.travarLote(limite)
+  if (linhas.length === 0) return resumo
+
+  let enviadasNaHora = await deps.dmsNaUltimaHora()
+  let primeira = true
+
+  for (const linha of linhas) {
+    const contaNoTeto = TIPOS_QUE_CONTAM_NO_TETO.includes(linha.kind)
+
+    if (contaNoTeto && enviadasNaHora >= TETO_DMS_POR_HORA) {
+      resumo.travadoPorTeto = true
+      // Devolve para a fila em vez de deixar travada em 'sending', sem
+      // gastar o orçamento de tentativas (isto não é uma falha de envio).
+      await deps.reagendarPorTeto(linha.id, linha.attempts)
+      resumo.reagendadas++
+      continue
+    }
+
+    // Isolado do resto do lote: uma falha aqui (ex: erro de banco ao
+    // buscar o contato para checar a janela de 24h) não pode derrubar as
+    // linhas seguintes. Não usa classificarErro: podeEnviarLinha só lê o
+    // banco, nunca fala com a Meta, então o erro nunca é ErroInstagram —
+    // classificarErro sempre devolveria permanente=true e nunca
+    // reagendaria. O orçamento de tentativas já limita o retrabalho, então
+    // basta ele para decidir entre reagendar e desistir.
+    let permissao: { ok: true } | { ok: false; motivo: string }
+    try {
+      permissao = await deps.podeEnviarLinha(linha, deps.agora())
+    } catch (erro) {
+      const mensagem = erro instanceof Error ? erro.message : String(erro)
+      if (linha.attempts >= MAX_TENTATIVAS) {
+        await deps.marcarFalha(linha.id, mensagem)
+        resumo.falhas++
+      } else {
+        await deps.reagendarTentativa(linha.id, mensagem, linha.attempts)
+        resumo.reagendadas++
+      }
+      continue
+    }
+
+    if (!permissao.ok) {
+      await deps.marcarPulada(linha.id, permissao.motivo)
+      resumo.puladas++
+      continue
+    }
+
+    if (!primeira) await deps.esperar(INTERVALO_MS)
+    primeira = false
+
+    try {
+      await deps.enviar(linha)
+    } catch (erro) {
+      const { mensagem, permanente } = classificarErro(erro)
+      const acabaramTentativas = linha.attempts >= MAX_TENTATIVAS
+
+      if (permanente || acabaramTentativas) {
+        await deps.marcarFalha(linha.id, mensagem)
+        resumo.falhas++
+      } else {
+        await deps.reagendarTentativa(linha.id, mensagem, linha.attempts)
+        resumo.reagendadas++
+      }
+      continue
+    }
+
+    // A partir daqui a mensagem JÁ FOI ENVIADA DE VERDADE — nada abaixo
+    // pode reagendar nem falhar esta linha, senão a próxima rodada manda a
+    // MESMA mensagem de novo para uma pessoa real.
+    resumo.enviadas++
+    if (contaNoTeto) enviadasNaHora++
+
+    try {
+      await deps.marcarEnviada(linha.id)
+    } catch (erro) {
+      // Fica travada em 'sending'; o resgate de linha travada (5 min)
+      // resolve sozinho, do mesmo jeito que resolveria se o processo
+      // tivesse morrido aqui por corte da Vercel.
+      console.error(
+        `[worker] enviada mas falha ao registrar (linha ${linha.id}):`,
+        erro instanceof Error ? erro.message : String(erro)
+      )
+    }
+  }
+
+  return resumo
+}
+```
+
+- [ ] **Step 6: Atualizar `tests/worker.test.ts`**
+
+No helper `deps()`, adicionar `reagendarPorTeto: vi.fn(async () => {})` ao objeto retornado.
+
+Trocar o teste que hoje verifica `reagendarTentativa` no bloqueio por teto:
+
+```typescript
+  it('linha nao enviada por teto volta para pending, nao fica travada, sem gastar tentativa', async () => {
+    const d = deps({
+      travarLote: vi.fn(async () => [linha({ attempts: 2 })]),
+      dmsNaUltimaHora: vi.fn(async () => 200),
+    })
+    await drenar(d)
+    expect(d.reagendarPorTeto).toHaveBeenCalledWith('q-1', 2)
+    expect(d.reagendarTentativa).not.toHaveBeenCalled()
+  })
+```
+
+Adicionar, no describe de teto:
+
+```typescript
+  it('private_reply conta no teto, mesmo tendo prazo proprio de 7 dias', async () => {
+    const d = deps({
+      travarLote: vi.fn(async () => [
+        linha({ kind: 'private_reply', comment_id: 'c-1', requires_open_window: false }),
+      ]),
+      dmsNaUltimaHora: vi.fn(async () => 200),
+    })
+    const r = await drenar(d)
+    expect(r.travadoPorTeto).toBe(true)
+    expect(d.enviar).not.toHaveBeenCalled()
+  })
+```
+
+Adicionar um novo describe para os dois casos de isolamento de falha:
+
+```typescript
+describe('drenar — falha isolada nao derruba o lote', () => {
+  it('erro ao checar permissao de envio reagenda so aquela linha, as outras continuam', async () => {
+    const d = deps({
+      travarLote: vi.fn(async () => [linha({ id: 'a' }), linha({ id: 'b' })]),
+      podeEnviarLinha: vi.fn(async (l: LinhaFila) => {
+        if (l.id === 'a') throw new Error('banco fora do ar')
+        return { ok: true as const }
+      }),
+    })
+    const r = await drenar(d)
+    expect(r.reagendadas).toBe(1)
+    expect(r.enviadas).toBe(1)
+    expect(d.reagendarTentativa).toHaveBeenCalledWith('a', 'banco fora do ar', 1)
+  })
+
+  it('falha ao MARCAR como enviada nao reagenda nem falha a linha (mensagem ja foi enviada de verdade)', async () => {
+    const d = deps({
+      travarLote: vi.fn(async () => [linha()]),
+      marcarEnviada: vi.fn(async () => {
+        throw new Error('timeout no banco')
+      }),
+    })
+    const r = await drenar(d)
+    expect(r.enviadas).toBe(1)
+    expect(r.falhas).toBe(0)
+    expect(r.reagendadas).toBe(0)
+    expect(d.marcarFalha).not.toHaveBeenCalled()
+    expect(d.reagendarTentativa).not.toHaveBeenCalled()
+  })
+})
+```
+
+Run: `npm test tests/worker.test.ts`
+Expected: PASS — 14 testes (2 alterados, 4 novos)
+
+- [ ] **Step 7: `lib/contacts.ts` — propagar erro de `buscarContato`, e tornar `completarUsernameFaltante` um melhor-esforço de verdade**
+
+Editar `lib/contacts.ts`. Duas funções mudam:
+
+```typescript
+export async function buscarContato(igUserId: string): Promise<ContatoRegistro | null> {
+  const { data, error } = await supabaseAdmin()
+    .from('contacts')
+    .select(CAMPOS)
+    .eq('ig_user_id', igUserId)
+    .maybeSingle()
+
+  if (error) throw new Error(`Falha ao buscar contato: ${error.message}`)
+
+  return (data as ContatoRegistro | null) ?? null
+}
+```
+
+(o resto de `garantirContato`, `registrarRespostaDaPessoa`, etc. não muda)
+
+```typescript
+/**
+ * O evento de DM e de resposta de story só traz o id numérico. Sem esta
+ * busca o painel mostra números em vez do @. Melhor esforço DE VERDADE:
+ * qualquer falha (Graph API ou banco) é engolida e logada — nunca pode
+ * derrubar o processamento do evento por causa de um dado cosmético.
+ */
+export async function completarUsernameFaltante(
+  contatoId: string,
+  igUserId: string,
+  token: string
+): Promise<void> {
+  try {
+    const username = await buscarUsername(token, igUserId)
+    if (!username) return
+
+    const { error } = await supabaseAdmin()
+      .from('contacts')
+      .update({ username, updated_at: new Date().toISOString() })
+      .eq('id', contatoId)
+
+    if (error) throw new Error(error.message)
+  } catch (erro) {
+    console.error(
+      '[contacts] falha ao completar username (melhor esforço, ignorado):',
+      erro instanceof Error ? erro.message : String(erro)
+    )
+  }
+}
+```
+
+- [ ] **Step 8: Testar as duas mudanças em `tests/contacts.test.ts`**
+
+Adicionar ao arquivo (mockando `@/lib/supabase` e `@/lib/instagram` pela primeira vez neste arquivo):
+
+```typescript
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+
+const estado = vi.hoisted(() => ({
+  erroBusca: null as { message: string } | null,
+  erroUpdate: null as { message: string } | null,
+}))
+
+vi.mock('@/lib/supabase', () => ({
+  supabaseAdmin: () => ({
+    from: () => ({
+      select: () => ({
+        eq: () => ({
+          maybeSingle: async () => ({ data: null, error: estado.erroBusca }),
+        }),
+      }),
+      update: () => ({
+        eq: async () => ({ error: estado.erroUpdate }),
+      }),
+    }),
+  }),
+}))
+
+vi.mock('@/lib/instagram', () => ({
+  buscarUsername: vi.fn(async () => 'joao'),
+}))
+
+beforeEach(() => {
+  estado.erroBusca = null
+  estado.erroUpdate = null
+})
+
+describe('buscarContato — propaga erro de banco', () => {
+  it('lanca quando a consulta falha, em vez de devolver null como se nao existisse', async () => {
+    estado.erroBusca = { message: 'conexao perdida' }
+    await expect(buscarContato('99')).rejects.toThrow(/conexao perdida/)
+  })
+})
+
+describe('completarUsernameFaltante — melhor esforco de verdade', () => {
+  it('nao lanca quando o update falha, so loga', async () => {
+    estado.erroUpdate = { message: 'timeout' }
+    await expect(completarUsernameFaltante('ct-1', '99', 'tok')).resolves.toBeUndefined()
+  })
+})
+```
+
+Atualizar o import no topo do arquivo para incluir `buscarContato` e `completarUsernameFaltante` junto de `paraEstadoRoteador`.
+
+Run: `npm test tests/contacts.test.ts`
+Expected: PASS — 8 testes (2 novos)
+
+- [ ] **Step 9: Comparação em tempo constante nas 3 rotas de cron**
+
+Editar `app/api/queue/drain/route.ts` — trocar `autorizado`:
+
+```typescript
+import { compararConstante } from '@/lib/signature'
+
+function autorizado(request: Request): boolean {
+  return compararConstante(request.headers.get('authorization'), `Bearer ${getEnv().CRON_SECRET}`)
+}
+```
+
+Editar `app/api/cron/manutencao/route.ts` e `app/api/cron/refresh-token/route.ts` — trocar a checagem inline (`request.headers.get('authorization') !== \`Bearer ${getEnv().CRON_SECRET}\``) por:
+
+```typescript
+import { compararConstante } from '@/lib/signature'
+
+// ...
+
+if (!compararConstante(request.headers.get('authorization'), `Bearer ${getEnv().CRON_SECRET}`)) {
+  return NextResponse.json({ erro: 'não autorizado' }, { status: 401 })
+}
+```
+
+- [ ] **Step 10: Corrigir `enviarMensagem` na drenagem para não mandar `igsid: ''`, e travar/destravar a drenagem**
+
+Substituir `app/api/queue/drain/route.ts` inteiro por:
+
+```typescript
+import { NextResponse } from 'next/server'
+import { getEnv } from '@/lib/env'
+import { lerConfig } from '@/lib/config'
+import { buscarContato, registrarEnvioMeu } from '@/lib/contacts'
+import { enviarMensagem, responderComentario } from '@/lib/instagram'
+import { compararConstante } from '@/lib/signature'
+import {
+  dmsNaUltimaHora,
+  destravarDrenagem,
+  marcarEnviada,
+  marcarFalha,
+  marcarPulada,
+  podeEnviar,
+  reagendarPorTeto,
+  reagendarTentativa,
+  resgatarTravadas,
+  tentarTravarDrenagem,
+  travarLote,
+  type LinhaFila,
+} from '@/lib/queue'
+import { drenar } from '@/lib/worker'
+
+export const dynamic = 'force-dynamic'
+
+function autorizado(request: Request): boolean {
+  return compararConstante(request.headers.get('authorization'), `Bearer ${getEnv().CRON_SECRET}`)
+}
+
+export async function POST(request: Request) {
+  if (!autorizado(request)) {
+    return NextResponse.json({ erro: 'não autorizado' }, { status: 401 })
+  }
+
+  // O cron bate aqui a cada minuto desde antes de o Instagram ser
+  // conectado. Sem esta saída limpa, seriam ~1440 erros por dia no log do
+  // Supabase e o dono acharia que algo está quebrado.
+  const config = await lerConfig()
+  if (!config.access_token || !config.ig_user_id) {
+    return NextResponse.json({ pulado: 'Instagram não conectado' })
+  }
+
+  const { token, igUserId } = { token: config.access_token, igUserId: config.ig_user_id }
+
+  // O cron de minuto e o after() do webhook podem bater ao mesmo tempo —
+  // sem esta trava, duas execuções em paralelo leem o teto de 200/h
+  // separadamente e juntas furam o limite.
+  if (!(await tentarTravarDrenagem())) {
+    return NextResponse.json({ pulado: 'outra drenagem em andamento' })
+  }
+
+  try {
+    const resumo = await drenar({
+      travarLote,
+      resgatarTravadas,
+      dmsNaUltimaHora,
+      marcarEnviada,
+      marcarPulada,
+      marcarFalha,
+      reagendarTentativa,
+      reagendarPorTeto,
+      agora: () => new Date(),
+      esperar: (ms) => new Promise((r) => setTimeout(r, ms)),
+
+      podeEnviarLinha: async (linha, agora) => {
+        const contato = linha.contact_ig_id
+          ? await buscarContato(linha.contact_ig_id)
+          : null
+
+        return podeEnviar(
+          linha,
+          contato ? { lastReplyAt: contato.last_reply_at } : null,
+          agora
+        )
+      },
+
+      enviar: async (linha: LinhaFila) => {
+        if (linha.kind === 'public_reply') {
+          if (!linha.comment_id) throw new Error('resposta pública sem comment_id')
+          await responderComentario(token, linha.comment_id, linha.payload.text)
+          return
+        }
+
+        if (linha.kind === 'private_reply') {
+          if (!linha.comment_id) throw new Error('resposta privada sem comment_id')
+          await enviarMensagem(
+            token,
+            igUserId,
+            { tipo: 'comment', commentId: linha.comment_id },
+            linha.payload
+          )
+        } else {
+          // Nunca mandar um destinatário vazio para a Meta: se a linha não
+          // tem contact_ig_id, é uma inconsistência de dados que precisa
+          // falhar localmente (a mesma proteção que já existe acima para
+          // public_reply sem comment_id), não virar uma chamada real com
+          // igsid: ''.
+          if (!linha.contact_ig_id) {
+            throw new Error(`mensagem do tipo ${linha.kind} sem contact_ig_id`)
+          }
+          await enviarMensagem(
+            token,
+            igUserId,
+            { tipo: 'id', igsid: linha.contact_ig_id },
+            linha.payload
+          )
+        }
+
+        if (linha.contact_id) await registrarEnvioMeu(linha.contact_id)
+      },
+    })
+
+    return NextResponse.json(resumo)
+  } finally {
+    await destravarDrenagem()
+  }
+}
+```
+
+- [ ] **Step 11: Confirmar que compila e a suíte passa**
+
+Run: `npx tsc --noEmit && npm test tests/worker.test.ts tests/queue-drain-route.test.ts tests/contacts.test.ts tests/signature.test.ts`
+Expected: sem erros; todos os testes passando (o teste de `queue-drain-route.test.ts` existente continua passando — ele já mocka `@/lib/queue` inteiro, então a trava nova também vem mockada como no-op quando o módulo é mockado com `vi.mock('@/lib/queue', ...)` sem incluir `tentarTravarDrenagem`/`destravarDrenagem` explicitamente: adicionar `tentarTravarDrenagem: vi.fn(async () => true)` e `destravarDrenagem: vi.fn(async () => {})` ao mock em `tests/queue-drain-route.test.ts`, senão as chamadas reais tentam falar com o Supabase de verdade e o teste quebra)
+
+- [ ] **Step 12: Distinguir falha de infraestrutura de payload estranho no webhook, com dedupe por status (não mais delete)**
+
+Editar `app/api/webhook/route.ts` por completo:
+
+```typescript
+import { after } from 'next/server'
+import { NextResponse } from 'next/server'
+import { getEnv } from '@/lib/env'
+import { verificarAssinatura } from '@/lib/signature'
+import { extrairEventos, type EventoRecebido } from '@/lib/webhook-parse'
+import { lerConfig } from '@/lib/config'
+import { supabaseAdmin } from '@/lib/supabase'
+import {
+  buscarContato,
+  completarUsernameFaltante,
+  garantirContato,
+  paraEstadoRoteador,
+  registrarAutomacaoUsada,
+  registrarRespostaDaPessoa,
+} from '@/lib/contacts'
+import { routeComment, routeMessage } from '@/lib/router'
+import { enfileirar } from '@/lib/queue'
+import type { AutomationForRouting } from '@/lib/types'
+
+export const dynamic = 'force-dynamic'
+
+/** Handshake de verificação da Meta. */
+export async function GET(request: Request) {
+  const env = getEnv()
+  const params = new URL(request.url).searchParams
+
+  const modo = params.get('hub.mode')
+  const token = params.get('hub.verify_token')
+  const challenge = params.get('hub.challenge')
+
+  if (modo === 'subscribe' && token === env.WEBHOOK_VERIFY_TOKEN && challenge) {
+    return new Response(challenge, {
+      status: 200,
+      headers: { 'content-type': 'text/plain' },
+    })
+  }
+
+  return new Response('token de verificação inválido', { status: 403 })
+}
+
+export async function POST(request: Request) {
+  const env = getEnv()
+
+  // O corpo CRU: reserializar mudaria os bytes e a assinatura nunca bateria.
+  const corpoCru = await request.text()
+  const assinatura = request.headers.get('x-hub-signature-256')
+
+  if (!verificarAssinatura(corpoCru, assinatura, env.IG_APP_SECRET)) {
+    return NextResponse.json({ erro: 'assinatura inválida' }, { status: 401 })
+  }
+
+  // JSON quebrado não é infraestrutura NOSSA — é a Meta (ou um terceiro)
+  // mandando algo malformado. Precisa ficar FORA do try que vira 500: se
+  // entrasse ali, a Meta reentregaria o mesmo payload quebrado pra sempre
+  // sem nenhuma chance de um dia dar certo.
+  let corpo: unknown
+  try {
+    corpo = JSON.parse(corpoCru)
+  } catch {
+    return NextResponse.json({ recebido: true })
+  }
+
+  // Falha de INFRAESTRUTURA NOSSA é diferente de payload estranho: se o
+  // evento não foi processado de verdade (status continua 'recebido' em
+  // vez de 'processado' — ver processar()), devolver 500 aqui é o que faz
+  // a Meta reentregar sozinha, com backoff.
+  try {
+    await processar(corpo)
+  } catch (erro) {
+    console.error('[webhook] falha ao processar:', (erro as Error).message)
+    return NextResponse.json({ erro: 'falha ao processar, tente novamente' }, { status: 500 })
+  }
+
+  return NextResponse.json({ recebido: true })
+}
+
+async function processar(corpo: unknown): Promise<void> {
+  const config = await lerConfig()
+  if (!config.ig_user_id || !config.access_token) return
+
+  const eventos = extrairEventos(corpo, config.ig_user_id)
+  if (eventos.length === 0) return
+
+  // order('created_at') torna o desempate de escolherMatch (lib/matching.ts)
+  // determinístico: sem ORDER BY o Postgres não garante a ordem das linhas
+  // devolvidas, e duas automações com peso/tamanho de keyword EMPATADOS
+  // poderiam trocar de vencedora entre uma execução e outra sem nenhuma
+  // mudança de código — a mais antiga sempre vence o empate agora.
+  const { data, error: erroAutomacoes } = await supabaseAdmin()
+    .from('automations')
+    .select('*')
+    .eq('is_active', true)
+    .order('created_at')
+
+  // Sem isso, um soluço de conexão faz automacoes virar [], todo evento do
+  // lote é roteado para "ignore", a linha em events já foi inserida com
+  // sucesso mais abaixo, e o endpoint devolvia 200 — a Meta nunca
+  // reentregava um evento que na prática nunca foi analisado de verdade.
+  if (erroAutomacoes) {
+    throw new Error(`Falha ao buscar automações ativas: ${erroAutomacoes.message}`)
+  }
+
+  const automacoes = (data ?? []).map(paraAutomacaoRoteador)
+  let algoEnfileirado = false
+  let falhaDeInfra = false
+
+  for (const evento of eventos) {
+    // Trava contra reentrega: se o external_id já existe, confere o
+    // status. 'processado' é duplicata de verdade — ignora. 'recebido' é
+    // uma tentativa anterior que não terminou (ex: o processo morreu no
+    // meio) — processa de novo, é exatamente o que a reentrega da Meta
+    // deveria conseguir fazer.
+    const { error: erroEvento } = await supabaseAdmin().from('events').insert({
+      external_id: evento.externalId,
+      type: evento.tipo,
+      contact_ig_id: evento.fromIgId,
+      raw: evento as unknown as Record<string, unknown>,
+    })
+
+    if (erroEvento) {
+      if (erroEvento.code === '23505') {
+        const { data: existente, error: erroConsulta } = await supabaseAdmin()
+          .from('events')
+          .select('id')
+          .eq('external_id', evento.externalId)
+          .eq('status', 'processado')
+          .maybeSingle()
+
+        // Sem saber se já foi processado de verdade, não dá pra decidir
+        // com segurança entre "ignora" e "processa de novo" — a direção
+        // errada aqui reenviaria uma DM pra uma pessoa real. Trata como
+        // falha de infra: a Meta reentrega e a checagem roda de novo.
+        if (erroConsulta) {
+          console.error(
+            '[webhook] falha ao checar status do evento duplicado:',
+            erroConsulta.message
+          )
+          falhaDeInfra = true
+          continue
+        }
+
+        if (existente) continue
+        // status ainda 'recebido': cai para tratarEvento abaixo, sem inserir
+        // linha nova — reaproveita a que já existe.
+      } else {
+        console.error('[webhook] falha ao gravar evento:', erroEvento.message)
+        falhaDeInfra = true
+        continue
+      }
+    }
+
+    // Um evento com defeito não pode derrubar os outros do mesmo lote: a
+    // Meta manda vários por payload, e cada um já foi gravado em events
+    // acima — se um throw escapasse daqui, os eventos seguintes nunca
+    // seriam processados nem os já enfileirados disparariam a drenagem.
+    try {
+      const enfileirou = await tratarEvento(evento, automacoes, config)
+      algoEnfileirado = algoEnfileirado || enfileirou
+    } catch (erro) {
+      console.error('[webhook] falha ao tratar evento:', (erro as Error).message)
+      falhaDeInfra = true
+      // NÃO marca como processado — status continua 'recebido', então uma
+      // reentrega da Meta (ou uma futura tentativa) vai tentar de novo.
+    }
+  }
+
+  // Dispara a drenagem já, para o envio parecer instantâneo. A trava
+  // atômica da fila garante que rodar junto com o cron não envia em
+  // dobro, e a trava de execução única (drain lock) garante que múltiplas
+  // drenagens disparadas por uma rajada de eventos não rodem em paralelo.
+  if (algoEnfileirado) {
+    after(async () => {
+      await fetch(`${getEnv().APP_URL}/api/queue/drain`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${getEnv().CRON_SECRET}` },
+      }).catch(() => {})
+    })
+  }
+
+  if (falhaDeInfra) {
+    throw new Error('Falha ao processar um ou mais eventos do lote — ver logs.')
+  }
+}
+
+async function tratarEvento(
+  evento: EventoRecebido,
+  automacoes: AutomationForRouting[],
+  config: { ig_user_id: string | null; access_token: string | null }
+): Promise<boolean> {
+  let contatoExistente = await buscarContato(evento.fromIgId)
+
+  // Mensagem da pessoa abre a janela de 24h, mesmo quando o texto não casa
+  // nenhuma automação — a Meta considera a janela aberta por QUALQUER
+  // mensagem recebida, não só pelas que disparam alguma automação.
+  // Comentário não abre: a Meta trata comentário e conversa como coisas
+  // separadas.
+  //
+  // Precisa existir uma linha de contato para a atualização ter efeito —
+  // por isso garantimos o contato aqui (mesmo que nada acabe casando) em
+  // vez de só criá-lo lá embaixo no caminho de enfileiramento. Sem isso, a
+  // primeira mensagem de alguém que já bate uma automação registraria
+  // last_reply_at ANTES de o contato existir (UPDATE em zero linhas, sem
+  // efeito), e o próprio envio que essa mensagem dispara veria a janela
+  // fechada.
+  if (evento.tipo === 'message') {
+    contatoExistente ??= await garantirContato(evento.fromIgId, null)
+    await registrarRespostaDaPessoa(evento.fromIgId)
+  }
+
+  const resultado =
+    evento.tipo === 'comment'
+      ? routeComment({
+          commentId: evento.commentId,
+          commentText: evento.commentText,
+          commentCreatedAt: evento.commentCreatedAt,
+          mediaId: evento.mediaId,
+          fromIgId: evento.fromIgId,
+          ownerIgId: config.ig_user_id ?? '',
+          automations: automacoes,
+          contact: paraEstadoRoteador(contatoExistente),
+        })
+      : routeMessage({
+          text: evento.text,
+          quickReplyPayload: evento.quickReplyPayload,
+          isStoryReply: evento.isStoryReply,
+          fromIgId: evento.fromIgId,
+          automations: automacoes,
+          contact: paraEstadoRoteador(contatoExistente),
+        })
+
+  if (resultado.action === 'ignore') {
+    // Marca como processado AQUI: não há mais nenhum efeito colateral
+    // pendente para este evento, então é seguro dizer "terminado" — uma
+    // reentrega da Meta a partir daqui seria uma duplicata de verdade.
+    // O erro precisa propagar: se o UPDATE falhar, a linha fica 'recebido'
+    // com o trabalho já terminado, e SEM o throw ninguém saberia — o
+    // mecanismo inteiro de dedupe por status depende deste UPDATE ter
+    // sucesso ou o chamador saber que não teve.
+    const { error } = await supabaseAdmin()
+      .from('events')
+      .update({ handled_by: null, decision: resultado.reason, status: 'processado' })
+      .eq('external_id', evento.externalId)
+    if (error) throw new Error(`Falha ao marcar evento como processado: ${error.message}`)
+    return false
+  }
+
+  const contato =
+    contatoExistente ??
+    (await garantirContato(
+      evento.fromIgId,
+      evento.tipo === 'comment' ? evento.fromUsername : null
+    ))
+
+  if (!contato.username && config.access_token) {
+    await completarUsernameFaltante(contato.id, evento.fromIgId, config.access_token)
+  }
+
+  await registrarAutomacaoUsada(contato.id, resultado.automationId)
+
+  const criadas = await enfileirar(resultado.drafts, contato.id)
+
+  // Só marca 'processado' DEPOIS que enfileirar termina: se qualquer coisa
+  // acima (registrarAutomacaoUsada, enfileirar) lançar, o catch em
+  // processar() pega, o status fica 'recebido', e uma reentrega tenta de
+  // novo em vez de achar isto marcado como terminado sem ter enfileirado
+  // nada. Pela mesma razão, o erro deste UPDATE precisa propagar — senão
+  // o enfileiramento já aconteceu, mas nada registra que terminou, e o
+  // mecanismo de dedupe por status perde exatamente a garantia que existe
+  // pra dar.
+  const { error: erroFinal } = await supabaseAdmin()
+    .from('events')
+    .update({
+      handled_by: resultado.automationId,
+      decision: 'enfileirado',
+      status: 'processado',
+    })
+    .eq('external_id', evento.externalId)
+  if (erroFinal) throw new Error(`Falha ao marcar evento como processado: ${erroFinal.message}`)
+
+  return criadas > 0
+}
+
+function paraAutomacaoRoteador(linha: Record<string, unknown>): AutomationForRouting {
+  return {
+    id: String(linha.id),
+    keywords: (linha.keywords as string[]) ?? [],
+    matchType: linha.match_type as AutomationForRouting['matchType'],
+    mediaId: (linha.media_id as string | null) ?? null,
+    triggerComment: Boolean(linha.trigger_comment),
+    triggerStory: Boolean(linha.trigger_story),
+    triggerDm: Boolean(linha.trigger_dm),
+    publicReplyEnabled: Boolean(linha.public_reply_enabled),
+    publicReplyVariations: (linha.public_reply_variations as string[]) ?? [],
+    welcomeDm: (linha.welcome_dm as string | null) ?? null,
+    quickReplyLabel: (linha.quick_reply_label as string | null) ?? null,
+    linkText: (linha.link_text as string | null) ?? null,
+    linkButtonLabel: (linha.link_button_label as string | null) ?? null,
+    linkUrl: (linha.link_url as string | null) ?? null,
+    reminderEnabled: Boolean(linha.reminder_enabled),
+    reminderText: (linha.reminder_text as string | null) ?? null,
+    reminderDelayMinutes: Number(linha.reminder_delay_minutes ?? 60),
+  }
+}
+```
+
+- [ ] **Step 13: Testar o comportamento da rota do webhook**
+
+Criar `tests/webhook-route.test.ts`. Mocka os módulos que o route handler consome (não o cliente Supabase real) e uma tabela `events`/`automations` falsa em memória com o campo `status`, do jeito mais simples que ainda exercita o handler de verdade:
+
+```typescript
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { assinar } from '@/lib/signature'
+
+const estado = vi.hoisted(() => ({
+  eventos: new Map<string, Record<string, unknown>>(),
+  automacoes: [] as Record<string, unknown>[],
+  erroAutomacoes: null as { message: string } | null,
+}))
+
+vi.mock('@/lib/supabase', () => ({
+  supabaseAdmin: () => ({
+    from: (tabela: string) => {
+      if (tabela === 'automations') {
+        return {
+          select: () => ({
+            eq: () => ({
+              order: async () => ({ data: estado.automacoes, error: estado.erroAutomacoes }),
+            }),
+          }),
+        }
+      }
+      if (tabela === 'events') {
+        return {
+          insert: async (linha: Record<string, unknown>) => {
+            const id = linha.external_id as string
+            if (estado.eventos.has(id)) {
+              return { error: { code: '23505', message: 'duplicate key value violates unique constraint' } }
+            }
+            estado.eventos.set(id, { ...linha, status: 'recebido' })
+            return { error: null }
+          },
+          select: () => ({
+            eq: (_c: string, id: string) => ({
+              eq: (_c2: string, status: string) => ({
+                maybeSingle: async () => {
+                  const atual = estado.eventos.get(id)
+                  return { data: atual?.status === status ? { id } : null, error: null }
+                },
+              }),
+            }),
+          }),
+          update: (campos: Record<string, unknown>) => ({
+            eq: async (_c: string, id: string) => {
+              const atual = estado.eventos.get(id)
+              if (atual) estado.eventos.set(id, { ...atual, ...campos })
+              return { error: null }
+            },
+          }),
+        }
+      }
+      throw new Error(`tabela nao mockada neste teste: ${tabela}`)
+    },
+  }),
+}))
+
+vi.mock('@/lib/config', () => ({
+  lerConfig: vi.fn(async () => ({ ig_user_id: 'dono-1', access_token: 'token-fixo' })),
+}))
+
+vi.mock('@/lib/contacts', () => ({
+  buscarContato: vi.fn(async () => null),
+  garantirContato: vi.fn(async (igUserId: string) => ({ id: `ct-${igUserId}`, username: null })),
+  paraEstadoRoteador: vi.fn(() => null),
+  registrarAutomacaoUsada: vi.fn(async () => {}),
+  registrarRespostaDaPessoa: vi.fn(async () => {}),
+  completarUsernameFaltante: vi.fn(async () => {}),
+}))
+
+const decisaoMock = vi.hoisted(() => ({
+  proxima: { action: 'ignore', reason: 'sem-match' } as
+    | { action: 'ignore'; reason: string }
+    | { action: 'enqueue'; automationId: string; drafts: unknown[] },
+}))
+
+vi.mock('@/lib/router', () => ({
+  routeComment: vi.fn(() => decisaoMock.proxima),
+  routeMessage: vi.fn(() => decisaoMock.proxima),
+}))
+
+vi.mock('@/lib/queue', () => ({
+  enfileirar: vi.fn(async (drafts: unknown[]) => drafts.length),
+}))
+
+vi.mock('@/lib/webhook-parse', () => ({
+  extrairEventos: vi.fn(),
+}))
+
+vi.mock('next/server', async (importarReal) => {
+  const real = await importarReal<typeof import('next/server')>()
+  return { ...real, after: vi.fn((fn: () => unknown) => fn()) }
+})
+
+import { extrairEventos } from '@/lib/webhook-parse'
+import { enfileirar } from '@/lib/queue'
+import { GET, POST } from '@/app/api/webhook/route'
+
+const ORIGINAL_ENV = process.env
+const SECRET = 'segredo-do-app'
+
+beforeEach(() => {
+  estado.eventos.clear()
+  estado.automacoes = []
+  estado.erroAutomacoes = null
+  decisaoMock.proxima = { action: 'ignore', reason: 'sem-match' }
+  vi.mocked(extrairEventos).mockReset()
+  vi.mocked(enfileirar).mockClear()
+  vi.stubGlobal('fetch', vi.fn(async () => new Response('{}')))
+  process.env = {
+    ...ORIGINAL_ENV,
+    SUPABASE_URL: 'https://exemplo.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'chave',
+    IG_APP_ID: 'app-id',
+    IG_APP_SECRET: SECRET,
+    WEBHOOK_VERIFY_TOKEN: 'verify',
+    CRON_SECRET: 'segredo-cron',
+    PANEL_USER: 'user',
+    PANEL_PASSWORD: 'senha',
+    APP_URL: 'http://localhost:3000',
+  }
+})
+
+function evento(externalId: string) {
+  return {
+    externalId,
+    tipo: 'comment' as const,
+    fromIgId: 'visitante-1',
+    fromUsername: 'visitante',
+    commentId: externalId,
+    commentText: 'quero',
+    commentCreatedAt: new Date().toISOString(),
+    mediaId: 'media-1',
+  }
+}
+
+function requisicao(corpo: string, assinaturaValida = true) {
+  const assinatura = assinaturaValida ? assinar(corpo, SECRET) : 'sha256=invalido'
+  return new Request('http://localhost:3000/api/webhook', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-hub-signature-256': assinatura },
+    body: corpo,
+  })
+}
+
+describe('GET /api/webhook — handshake', () => {
+  it('devolve o challenge com o token certo', async () => {
+    const r = await GET(
+      new Request('http://localhost:3000/api/webhook?hub.mode=subscribe&hub.verify_token=verify&hub.challenge=abc123')
+    )
+    expect(r.status).toBe(200)
+    expect(await r.text()).toBe('abc123')
+  })
+
+  it('rejeita com token errado', async () => {
+    const r = await GET(
+      new Request('http://localhost:3000/api/webhook?hub.mode=subscribe&hub.verify_token=errado&hub.challenge=abc123')
+    )
+    expect(r.status).toBe(403)
+  })
+})
+
+describe('POST /api/webhook — assinatura', () => {
+  it('rejeita assinatura invalida com 401, sem tocar no banco', async () => {
+    const r = await POST(requisicao('{"entry":[]}', false))
+    expect(r.status).toBe(401)
+    expect(estado.eventos.size).toBe(0)
+  })
+})
+
+describe('POST /api/webhook — JSON malformado nao vira 500', () => {
+  it('corpo que nao e JSON valido responde 200, nunca reentregavel em loop', async () => {
+    const r = await POST(requisicao('isto nao e json'))
+    expect(r.status).toBe(200)
+    expect(extrairEventos).not.toHaveBeenCalled()
+  })
+})
+
+describe('POST /api/webhook — falha de infraestrutura vira 500', () => {
+  it('erro ao buscar automacoes responde 500 e nao grava evento', async () => {
+    vi.mocked(extrairEventos).mockReturnValue([evento('ev-1')])
+    estado.erroAutomacoes = { message: 'conexao perdida' }
+
+    const r = await POST(requisicao('{"entry":[{}]}'))
+    expect(r.status).toBe(500)
+    expect(estado.eventos.size).toBe(0)
+  })
+
+  it('evento que estoura ao tratar fica com status recebido, resposta 500', async () => {
+    vi.mocked(extrairEventos).mockReturnValue([evento('ev-2')])
+    decisaoMock.proxima = { action: 'enqueue', automationId: 'auto-1', drafts: [{}] }
+    vi.mocked(enfileirar).mockRejectedValueOnce(new Error('banco fora do ar'))
+
+    const r = await POST(requisicao('{"entry":[{}]}'))
+    expect(r.status).toBe(500)
+    expect(estado.eventos.get('ev-2')).toMatchObject({ status: 'recebido' })
+  })
+
+  it('um evento falhando nao impede o outro do mesmo lote de ser processado', async () => {
+    vi.mocked(extrairEventos).mockReturnValue([evento('ev-3'), evento('ev-4')])
+    decisaoMock.proxima = { action: 'enqueue', automationId: 'auto-1', drafts: [{}] }
+    vi.mocked(enfileirar)
+      .mockRejectedValueOnce(new Error('banco fora do ar'))
+      .mockResolvedValueOnce(1)
+
+    const r = await POST(requisicao('{"entry":[{}]}'))
+    expect(r.status).toBe(500)
+    expect(estado.eventos.get('ev-3')).toMatchObject({ status: 'recebido' })
+    expect(estado.eventos.get('ev-4')).toMatchObject({ status: 'processado' })
+  })
+
+  it('reentrega de um evento que ficou "recebido" processa de novo, nao e descartada como duplicata', async () => {
+    estado.eventos.set('ev-retry', { external_id: 'ev-retry', status: 'recebido' })
+    vi.mocked(extrairEventos).mockReturnValue([evento('ev-retry')])
+    decisaoMock.proxima = { action: 'enqueue', automationId: 'auto-1', drafts: [{}] }
+
+    const r = await POST(requisicao('{"entry":[{}]}'))
+    expect(r.status).toBe(200)
+    expect(enfileirar).toHaveBeenCalledTimes(1)
+    expect(estado.eventos.get('ev-retry')).toMatchObject({ status: 'processado' })
+  })
+})
+
+describe('POST /api/webhook — caminho feliz', () => {
+  it('evento novo enfileirado responde 200 e dispara a drenagem', async () => {
+    vi.mocked(extrairEventos).mockReturnValue([evento('ev-5')])
+    decisaoMock.proxima = { action: 'enqueue', automationId: 'auto-1', drafts: [{}, {}] }
+
+    const r = await POST(requisicao('{"entry":[{}]}'))
+    expect(r.status).toBe(200)
+    expect(await r.json()).toEqual({ recebido: true })
+    expect(estado.eventos.get('ev-5')).toMatchObject({ external_id: 'ev-5', status: 'processado' })
+    expect(fetch).toHaveBeenCalledWith(
+      expect.stringContaining('/api/queue/drain'),
+      expect.objectContaining({ method: 'POST' })
+    )
+  })
+
+  it('evento ja processado (duplicata de verdade) e ignorado silenciosamente, responde 200', async () => {
+    estado.eventos.set('ev-6', { external_id: 'ev-6', status: 'processado' })
+    vi.mocked(extrairEventos).mockReturnValue([evento('ev-6')])
+
+    const r = await POST(requisicao('{"entry":[{}]}'))
+    expect(r.status).toBe(200)
+    expect(enfileirar).not.toHaveBeenCalled()
+  })
+
+  it('evento ignorado pelo roteador marca status processado, nao chama enfileirar nem dispara drenagem', async () => {
+    vi.mocked(extrairEventos).mockReturnValue([evento('ev-7')])
+    decisaoMock.proxima = { action: 'ignore', reason: 'sem-match' }
+
+    const r = await POST(requisicao('{"entry":[{}]}'))
+    expect(r.status).toBe(200)
+    expect(enfileirar).not.toHaveBeenCalled()
+    expect(fetch).not.toHaveBeenCalled()
+    expect(estado.eventos.get('ev-7')).toMatchObject({ status: 'processado' })
+  })
+})
+```
+
+Run: `npm test tests/webhook-route.test.ts`
+Expected: PASS — 11 testes
+
+- [ ] **Step 14: Confirmar que a suíte inteira passa**
+
+Run: `npx tsc --noEmit && npm test`
+Expected: sem erros; todos os testes passando
+
+- [ ] **Step 15: Commit**
+
+```bash
+git add db/schema.sql lib/queue.ts lib/worker.ts lib/signature.ts lib/contacts.ts app/api/queue/drain/route.ts app/api/cron/manutencao/route.ts app/api/cron/refresh-token/route.ts app/api/webhook/route.ts tests/worker.test.ts tests/contacts.test.ts tests/signature.test.ts tests/webhook-route.test.ts tests/queue-drain-route.test.ts
+git commit -m "Corrige teto/ritmo sob rajada, dedupe do webhook por status e falhas isoladas"
+```
+
+O corpo do commit deve registrar: drenagem disparada pelo webhook a cada evento podia rodar em paralelo com o cron de minuto e consigo mesma numa rajada, furando o ritmo de ~2/s e o teto de 200/h — corrigido com trava de execução única na tabela `config`; `private_reply` passou a contar no teto; falha ao contar mensagens da última hora agora falha fechado; bloqueio por teto não consome mais o orçamento de 3 tentativas; webhook responde 500 quando falha por infraestrutura nossa e marca o evento como `'recebido'` (nunca `'processado'`) nesse caso, para a Meta poder reentregar sem depender de um `delete()` ter sucesso; falha ao checar permissão de envio ou ao registrar que uma mensagem foi enviada não é mais confundida com falha de ENVIO (a segunda em especial evita reenviar uma mensagem que já chegou de verdade); `enviarMensagem` nunca mais é chamada com destinatário vazio; comparação de `CRON_SECRET` em tempo constante nas 3 rotas de cron; `buscarContato` propaga erro de banco em vez de fingir "contato não existe"; `completarUsernameFaltante` é melhor-esforço de verdade agora; ordem determinística na consulta de automações ativas evita que o desempate de palavra-chave dependa da ordem não garantida do Postgres.
+
+---
+
+## Task 19: Correções de segurança e conformidade com a API real do Instagram (revisão externa)
+
+Uma revisão externa (CodeRabbit) sobre o código já mergeado encontrou mais 9 problemas, verificados um a um contra o código e, quando necessário, contra a documentação oficial da Meta (Graph API) e da Zod. Um item (punctuation list em `lib/matching.ts`) foi avaliado e descartado — sem evidência de um contrato mais amplo no spec, e o comentário existente já explica o propósito exato do conjunto atual; mudar sem um caso de falha concreto arriscaria over-engineering. Outro (escapar a mensagem de erro em `app/page.tsx`) foi descartado porque a página ainda é um stub da Fase 1B — não existe renderização de `?erro=` hoje para sanitizar; a observação já está registrada no ledger para quando o painel for construído.
+
+1. **Important — cookie de `state` do OAuth com `secure: true` fixo** bloqueia o próprio login em `http://localhost` durante testes locais (Safari recusa `Secure` sem HTTPS; Chrome/Firefox aceitam, então o problema só aparece em alguns navegadores). Zero efeito em produção (HTTPS), mas atrapalha a verificação com túnel local da Task 17.
+2. **Important — `lib/instagram.ts` manda o `access_token` na query string** em vez do header `Authorization: Bearer`. A documentação oficial da Meta para `/messages` (verificado agora) mostra exatamente o header como forma correta — a query string funciona mas aparece em log de proxy/CDN/access log, o que é o tipo exato de vazamento que o projeto já evita em outros lugares (HMAC em tempo constante, segredo nunca em `NEXT_PUBLIC_`).
+3. **Important — `ErroInstagram` não classificava os códigos 4 e 32 como temporários.** Confirmado contra a documentação da Meta: código 4 é "Application request limit reached" e código 32 é "Page request limit reached" — são limites de taxa, exatamente o tipo de erro que já é tratado como temporário via HTTP 429, só que a Meta às vezes devolve esses códigos com outro status HTTP.
+4. **Important — `truncarTitulo`/`validarTituloBotao` cortam e contam por unidade UTF-16, não por caractere real.** Um emoji é um par substituto (2 unidades UTF-16); cortar no meio quebra o emoji em um caractere inválido, e contar por unidade torna o limite de 20 mais apertado do que deveria para título com emoji.
+5. **Important — nenhum timeout configurável nas chamadas à Graph API.** Uma chamada pendurada consome o tempo de execução inteiro da função (10s na Vercel Hobby) sem nenhuma proteção.
+6. **Important — `lib/env.ts` sem o guard `server-only`** e sem validação de formato de URL para `APP_URL`/`SUPABASE_URL` (hoje aceitam qualquer string não vazia, incluindo `"/"` ou `"https://"` incompletos).
+7. **Minor — `lib/webhook-parse.ts` confia cegamente em `v.timestamp` como string ISO.** A documentação disponível não fecha 100% o formato exato que a Meta envia no webhook de comentário (a API REST usa ISO 8601 confirmado; o webhook não tem exemplo público completo), mas o código de hoje não valida NADA — se o valor vier em outro formato ou tipo, ele é gravado sem checar se produz uma data válida.
+8. **Minor — `scripts/verificar-banco.mjs` chama funções que MUTAM a fila** (`claim_queue_batch`, `reclaim_stale_queue`) como parte de uma verificação que deveria ser só leitura.
+9. **Minor — o mesmo script insere uma linha de teste sem `try/finally`**, arriscando deixar lixo em `automations` se algo falhar entre o insert e o delete.
+
+**Files:**
+- Modify: `app/api/oauth/iniciar/route.ts`, `lib/instagram.ts`, `lib/limits.ts`, `lib/env.ts`, `lib/oauth.ts`, `lib/webhook-parse.ts`, `scripts/verificar-banco.mjs`, `db/schema.sql`, `tests/instagram.test.ts`, `tests/limits.test.ts`, `tests/oauth.test.ts`, `tests/webhook-parse.test.ts`
+- Create: none
+
+**Interfaces:**
+- `chamar()` (lib/instagram.ts, interno) ganha suporte a `headers` próprios e a `timeoutMs`
+- Nenhuma assinatura pública exportada muda
+
+- [ ] **Step 1: Cookie de `state` com `secure` condicional ao protocolo**
+
+Editar `app/api/oauth/iniciar/route.ts`:
+
+```typescript
+import { cookies } from 'next/headers'
+import { redirect } from 'next/navigation'
+import { getEnv } from '@/lib/env'
+import { COOKIE_STATE, gerarState, redirectUriDe, urlDeAutorizacao } from '@/lib/oauth'
+
+export const dynamic = 'force-dynamic'
+
+export async function GET() {
+  const env = getEnv()
+  const state = gerarState()
+
+  const jar = await cookies()
+  jar.set(COOKIE_STATE, state, {
+    httpOnly: true,
+    // https em produção; http só é aceitável em localhost/túnel de teste
+    // local — sem isso, testar o fluxo OAuth localmente falha em
+    // navegadores (Safari) que recusam cookie Secure fora de HTTPS.
+    secure: env.APP_URL.startsWith('https://'),
+    sameSite: 'lax',
+    maxAge: 600,
+    path: '/api/oauth',
+  })
+
+  redirect(urlDeAutorizacao(env.IG_APP_ID, redirectUriDe(env.APP_URL), state))
+}
+```
+
+- [ ] **Step 2: `lib/instagram.ts` — token via header, timeout, e códigos 4/32 como temporários**
+
+Substituir o topo do arquivo (até o fim de `chamar`) por:
+
+```typescript
+import { IG_LIMITS, truncarTitulo } from './limits'
+import type { SendPayload } from './types'
+
+export const GRAPH = 'https://graph.instagram.com/v25.0'
+const OAUTH_TOKEN_URL = 'https://api.instagram.com/oauth/access_token'
+const TIMEOUT_PADRAO_MS = 10_000
+
+export type Destino =
+  | { tipo: 'id'; igsid: string }
+  | { tipo: 'comment'; commentId: string }
+
+export class ErroInstagram extends Error {
+  readonly status: number
+  readonly code: number | null
+  readonly permanente: boolean
+
+  constructor(mensagem: string, status: number, code: number | null) {
+    super(mensagem)
+    this.name = 'ErroInstagram'
+    this.status = status
+    this.code = code
+    // Temporário: vale tentar de novo (sobrecarga, instabilidade, rede,
+    // rate limit). Códigos 4 ("Application request limit reached") e 32
+    // ("Page request limit reached") são os limites de taxa clássicos da
+    // Meta — às vezes vêm com status diferente de 429, mas são o mesmo
+    // tipo de erro. Permanente: a pessoa bloqueou, o comentário foi
+    // apagado, falta permissão — repetir só gasta tentativa.
+    this.permanente = !(
+      status === 429 ||
+      status >= 500 ||
+      status === 0 ||
+      code === 4 ||
+      code === 32
+    )
+  }
+}
+
+async function chamar(
+  url: string,
+  init: RequestInit & { corpo?: unknown; timeoutMs?: number } = {}
+): Promise<unknown> {
+  const { corpo, headers, timeoutMs = TIMEOUT_PADRAO_MS, ...resto } = init
+
+  const controlador = new AbortController()
+  const timer = setTimeout(() => controlador.abort(), timeoutMs)
+
+  let resposta: Response
+  try {
+    resposta = await fetch(url, {
+      ...resto,
+      headers: { ...headers, ...(corpo ? { 'content-type': 'application/json' } : {}) },
+      body: corpo ? JSON.stringify(corpo) : undefined,
+      signal: controlador.signal,
+    })
+  } catch (e) {
+    // Abort por timeout tem seu próprio nome de erro — sem distinguir,
+    // viraria uma mensagem de "falha de rede" genérica e enganosa.
+    const foiTimeout = e instanceof Error && e.name === 'AbortError'
+    throw new ErroInstagram(
+      foiTimeout
+        ? `Tempo limite de ${timeoutMs}ms excedido ao chamar a Meta`
+        : `Falha de rede: ${(e as Error).message}`,
+      0,
+      null
+    )
+  } finally {
+    clearTimeout(timer)
+  }
+
+  const dados = (await resposta.json().catch(() => null)) as
+    | { error?: { message?: string; code?: number } }
+    | null
+
+  if (!resposta.ok) {
+    throw new ErroInstagram(
+      dados?.error?.message ?? `HTTP ${resposta.status}`,
+      resposta.status,
+      dados?.error?.code ?? null
+    )
+  }
+
+  return dados
+}
+```
+
+Depois, trocar CADA função que hoje monta `?access_token=...` na URL e chama `chamar()` para passar o token no header — EXCETO `trocarPorTokenLongo`, `renovarToken` e `trocarCodigoPorTokenCurto`, que são trocas de OAuth e continuam com `access_token`/`client_secret` na query string ou no corpo (é assim que a Meta documenta a troca em si, não uma chamada autenticada por Bearer).
+
+```typescript
+export async function enviarMensagem(
+  token: string,
+  igUserId: string,
+  destino: Destino,
+  payload: SendPayload
+): Promise<void> {
+  const url = `${GRAPH}/${igUserId}/messages`
+
+  try {
+    await chamar(url, {
+      method: 'POST',
+      corpo: corpoDeEnvio(destino, payload),
+      headers: { authorization: `Bearer ${token}` },
+    })
+  } catch (erro) {
+    const rico = payload.type === 'button' || payload.type === 'quick_replies'
+
+    if (destino.tipo === 'comment' && rico && erro instanceof ErroInstagram && erro.permanente) {
+      await chamar(url, {
+        method: 'POST',
+        corpo: corpoDeEnvio(destino, { type: 'text', text: textoSimples(payload) }),
+        headers: { authorization: `Bearer ${token}` },
+      })
+      return
+    }
+
+    throw erro
+  }
+}
+```
+
+(`corpoDeEnvio`/`textoSimples` não mudam)
+
+```typescript
+export async function responderComentario(
+  token: string,
+  commentId: string,
+  texto: string
+): Promise<void> {
+  await chamar(`${GRAPH}/${commentId}/replies`, {
+    method: 'POST',
+    corpo: { message: texto },
+    headers: { authorization: `Bearer ${token}` },
+  })
+}
+
+export async function buscarPerfil(token: string) {
+  return (await chamar(`${GRAPH}/me?fields=user_id,username,name,profile_picture_url`, {
+    headers: { authorization: `Bearer ${token}` },
+  })) as {
+    user_id: string
+    username: string
+    name: string | null
+    profile_picture_url: string | null
+  }
+}
+
+export async function buscarUsername(
+  token: string,
+  igsid: string
+): Promise<string | null> {
+  try {
+    const dados = (await chamar(`${GRAPH}/${igsid}?fields=name,username`, {
+      headers: { authorization: `Bearer ${token}` },
+    })) as { username?: string }
+    return dados?.username ?? null
+  } catch {
+    return null
+  }
+}
+
+export async function assinarWebhooks(token: string, igUserId: string): Promise<void> {
+  // NUNCA incluir message_echoes: é campo separado e traria de volta as
+  // mensagens que nós mesmos enviamos, fazendo o app responder a si mesmo.
+  await chamar(`${GRAPH}/${igUserId}/subscribed_apps?subscribed_fields=comments,messages`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}` },
+  })
+}
+```
+
+```typescript
+export async function listarMidias(
+  token: string,
+  igUserId: string,
+  apos?: string
+): Promise<{ itens: Midia[]; proximo: string | null }> {
+  const campos = 'id,media_type,media_url,thumbnail_url,caption,permalink,timestamp'
+  let url = `${GRAPH}/${igUserId}/media?fields=${campos}&limit=25`
+  if (apos) url += `&after=${encodeURIComponent(apos)}`
+
+  const dados = (await chamar(url, { headers: { authorization: `Bearer ${token}` } })) as {
+    data?: Midia[]
+    paging?: { cursors?: { after?: string }; next?: string }
+  }
+
+  return {
+    itens: dados?.data ?? [],
+    proximo: dados?.paging?.next ? dados.paging.cursors?.after ?? null : null,
+  }
+}
+```
+
+```typescript
+export async function listarComentarios(
+  token: string,
+  mediaId: string,
+  apos?: string
+): Promise<{ itens: Comentario[]; proximo: string | null }> {
+  let url = `${GRAPH}/${mediaId}/comments?fields=id,text,timestamp,username,from&limit=50`
+  if (apos) url += `&after=${encodeURIComponent(apos)}`
+
+  const dados = (await chamar(url, { headers: { authorization: `Bearer ${token}` } })) as {
+    data?: Array<{
+      id: string
+      text?: string
+      timestamp: string
+      username?: string
+      from?: { id?: string; username?: string }
+    }>
+    paging?: { cursors?: { after?: string }; next?: string }
+  }
+
+  return {
+    itens: (dados?.data ?? []).map((c) => ({
+      id: c.id,
+      text: c.text ?? '',
+      timestamp: c.timestamp,
+      username: c.username ?? c.from?.username ?? null,
+      fromId: c.from?.id ?? null,
+    })),
+    proximo: dados?.paging?.next ? dados.paging.cursors?.after ?? null : null,
+  }
+}
+```
+
+(`trocarPorTokenLongo`, `renovarToken`, `trocarCodigoPorTokenCurto` não mudam — continuam com `access_token`/`client_secret` na query string, é assim que a Meta documenta a troca)
+
+- [ ] **Step 3: Atualizar `tests/instagram.test.ts` para o header, timeout e códigos 4/32**
+
+`fetchFalso` precisa capturar os headers enviados (hoje só captura `url` e `body`):
+
+```typescript
+function fetchFalso(respostas: Array<{ status: number; body: unknown }>) {
+  const chamadas: Array<{ url: string; body: unknown; headers: Record<string, string> }> = []
+  let i = 0
+
+  const fake = vi.fn(async (url: string, init?: RequestInit) => {
+    chamadas.push({
+      url,
+      body: init?.body ? JSON.parse(String(init.body)) : null,
+      headers: (init?.headers as Record<string, string>) ?? {},
+    })
+    const r = respostas[Math.min(i, respostas.length - 1)]
+    i++
+    return {
+      ok: r.status >= 200 && r.status < 300,
+      status: r.status,
+      json: async () => r.body,
+      text: async () => JSON.stringify(r.body),
+    } as Response
+  })
+
+  vi.stubGlobal('fetch', fake)
+  return chamadas
+}
+```
+
+Adicionar um novo describe:
+
+```typescript
+describe('token via header, nunca via query string', () => {
+  it('enviarMensagem manda o token no header Authorization, nao na URL', async () => {
+    const chamadas = fetchFalso([{ status: 200, body: { message_id: 'm1' } }])
+    await enviarMensagem('tok-secreto', '1', { tipo: 'id', igsid: '99' }, { type: 'text', text: 'oi' })
+    expect(chamadas[0].url).not.toContain('tok-secreto')
+    expect(chamadas[0].headers.authorization).toBe('Bearer tok-secreto')
+  })
+
+  it('assinarWebhooks tambem usa o header', async () => {
+    const chamadas = fetchFalso([{ status: 200, body: {} }])
+    await assinarWebhooks('tok-secreto', '1')
+    expect(chamadas[0].url).not.toContain('tok-secreto')
+    expect(chamadas[0].headers.authorization).toBe('Bearer tok-secreto')
+  })
+})
+
+describe('ErroInstagram — codigos 4 e 32 sao temporarios mesmo sem status 429', () => {
+  it('codigo 4 (limite de chamadas do app)', async () => {
+    fetchFalso([{ status: 400, body: { error: { message: 'limite', code: 4 } } }])
+    const erro = await erroDe(
+      enviarMensagem('tok', '1', { tipo: 'id', igsid: '9' }, { type: 'text', text: 'oi' })
+    )
+    expect(erro.permanente).toBe(false)
+  })
+
+  it('codigo 32 (limite de chamadas da pagina)', async () => {
+    fetchFalso([{ status: 400, body: { error: { message: 'limite', code: 32 } } }])
+    const erro = await erroDe(
+      enviarMensagem('tok', '1', { tipo: 'id', igsid: '9' }, { type: 'text', text: 'oi' })
+    )
+    expect(erro.permanente).toBe(false)
+  })
+})
+
+describe('chamar — timeout', () => {
+  it('abortada por timeout vira ErroInstagram temporario', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((_url: string, init?: RequestInit) => {
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+          })
+        })
+      })
+    )
+    const erro = await erroDe(
+      enviarMensagem('tok', '1', { tipo: 'id', igsid: '9' }, { type: 'text', text: 'oi' })
+    )
+    expect(erro.permanente).toBe(false)
+    expect(erro.message).toMatch(/[Tt]empo limite/)
+  })
+})
+```
+
+Run: `npm test tests/instagram.test.ts`
+Expected: PASS — 6 testes novos, nenhum dos existentes quebrado
+
+- [ ] **Step 4: `lib/limits.ts` — truncar e contar por code point, não por unidade UTF-16**
+
+Editar `lib/limits.ts`:
+
+```typescript
+export function validarTituloBotao(titulo: string): string | null {
+  if (!titulo.trim()) return 'O rótulo do botão não pode ficar vazio.'
+
+  const tamanho = Array.from(titulo).length
+  if (tamanho > IG_LIMITS.BUTTON_TITLE_CHARS) {
+    return `O rótulo tem ${tamanho} caracteres e o limite é ${IG_LIMITS.BUTTON_TITLE_CHARS} caracteres.`
+  }
+
+  return null
+}
+
+export function truncarTitulo(titulo: string): string {
+  return Array.from(titulo).slice(0, IG_LIMITS.QUICK_REPLY_TITLE_CHARS).join('')
+}
+```
+
+Adicionar a `tests/limits.test.ts`:
+
+```typescript
+describe('truncarTitulo e validarTituloBotao — code point, nao UTF-16', () => {
+  it('nao corta um emoji ao meio quando ele cai exatamente no limite', () => {
+    const titulo = 'a'.repeat(19) + '🎉'
+    expect(truncarTitulo(titulo + 'sobra')).toBe(titulo)
+  })
+
+  it('conta emoji como 1 caractere, nao 2', () => {
+    const titulo = 'a'.repeat(19) + '🎉'
+    expect(validarTituloBotao(titulo)).toBeNull()
+  })
+
+  it('recusa quando passa de 20 code points mesmo com emoji', () => {
+    const titulo = 'a'.repeat(20) + '🎉'
+    expect(validarTituloBotao(titulo)).toMatch(/21 caracteres/)
+  })
+})
+```
+
+Run: `npm test tests/limits.test.ts`
+Expected: PASS — 3 testes novos
+
+- [ ] **Step 5: `lib/env.ts` — `server-only`, e URL validada com protocolo restrito**
+
+Instalar a dependência:
+
+```bash
+npm install server-only
+```
+
+Editar `lib/env.ts`:
+
+```typescript
+import 'server-only'
+import { z } from 'zod'
+
+const obrigatoria = z.string().trim().min(1)
+const urlObrigatoria = z.url({ protocol: /^https?$/ })
+
+const schema = z.object({
+  SUPABASE_URL: urlObrigatoria,
+  SUPABASE_SERVICE_ROLE_KEY: obrigatoria,
+  IG_APP_ID: obrigatoria,
+  IG_APP_SECRET: obrigatoria,
+  WEBHOOK_VERIFY_TOKEN: obrigatoria,
+  CRON_SECRET: obrigatoria,
+  PANEL_USER: obrigatoria,
+  PANEL_PASSWORD: obrigatoria,
+  APP_URL: urlObrigatoria,
+})
+
+export type Env = z.infer<typeof schema>
+
+export function parseEnv(source: Record<string, string | undefined>): Env {
+  const result = schema.safeParse(source)
+
+  if (!result.success) {
+    const invalidas = result.error.issues.map((i) => i.path.join('.')).join(', ')
+    throw new Error(`Variáveis de ambiente ausentes ou inválidas: ${invalidas}`)
+  }
+
+  return { ...result.data, APP_URL: result.data.APP_URL.replace(/\/+$/, '') }
+}
+
+let cache: Env | null = null
+
+export function getEnv(): Env {
+  cache ??= parseEnv(process.env)
+  return cache
+}
+```
+
+`z.url({protocol: /^https?$/})` aceita `http://localhost:3000` (sem restrição de hostname, só de protocolo) e rejeita `"/"`, `"https://"` incompleto, e qualquer coisa que não seja uma URL absoluta com `http`/`https`.
+
+- [ ] **Step 6: Testar a validação de URL em `tests/env.test.ts`**
+
+Adicionar:
+
+```typescript
+describe('parseEnv — URL de APP_URL e SUPABASE_URL', () => {
+  it('aceita http://localhost para desenvolvimento local', () => {
+    expect(parseEnv({ ...completo, APP_URL: 'http://localhost:3000' }).APP_URL).toBe(
+      'http://localhost:3000'
+    )
+  })
+
+  it('recusa caminho relativo', () => {
+    expect(() => parseEnv({ ...completo, APP_URL: '/' })).toThrow(/APP_URL/)
+  })
+
+  it('recusa URL incompleta', () => {
+    expect(() => parseEnv({ ...completo, SUPABASE_URL: 'https://' })).toThrow(/SUPABASE_URL/)
+  })
+
+  it('recusa protocolo que nao seja http/https', () => {
+    expect(() => parseEnv({ ...completo, APP_URL: 'ftp://exemplo.com' })).toThrow(/APP_URL/)
+  })
+})
+```
+
+Run: `npm test tests/env.test.ts`
+Expected: PASS — 4 testes novos
+
+- [ ] **Step 7: `lib/oauth.ts` — `redirectUriDe` defensivo contra barra final**
+
+Editar `lib/oauth.ts` (hoje `env.APP_URL` já vem sem barra final de `getEnv()`, mas a função fica correta por conta própria em vez de depender do chamador normalizar):
+
+```typescript
+export function redirectUriDe(appUrl: string): string {
+  return `${appUrl.replace(/\/+$/, '')}/api/oauth/callback`
+}
+```
+
+Adicionar a `tests/oauth.test.ts`, no describe de `redirectUriDe`:
+
+```typescript
+  it('remove barra final do appUrl para nao gerar barra dupla', () => {
+    expect(redirectUriDe('https://app.vercel.app/')).toBe(
+      'https://app.vercel.app/api/oauth/callback'
+    )
+  })
+```
+
+Run: `npm test tests/oauth.test.ts`
+Expected: PASS — 1 teste novo
+
+- [ ] **Step 8: `lib/webhook-parse.ts` — timestamp tolerante a epoch numérico, sempre validado**
+
+Editar `lib/webhook-parse.ts`. Adicionar um helper e usá-lo em vez de confiar cegamente no valor:
+
+```typescript
+/**
+ * O formato exato do timestamp no webhook de comentário não tem exemplo
+ * público fechado — a API REST usa ISO 8601, mas a Meta às vezes manda
+ * epoch em segundos em outros webhooks. Aceita os dois formatos e SEMPRE
+ * valida que produz uma data de verdade antes de usar; qualquer coisa que
+ * não vire uma data válida cai no mesmo fallback de hoje (agora).
+ */
+function paraDataIsoValida(bruto: unknown): string {
+  if (typeof bruto === 'number') {
+    const data = new Date(bruto * 1000)
+    if (!Number.isNaN(data.getTime())) return data.toISOString()
+  }
+
+  if (typeof bruto === 'string' && bruto) {
+    const data = new Date(bruto)
+    if (!Number.isNaN(data.getTime())) return data.toISOString()
+  }
+
+  return new Date().toISOString()
+}
+```
+
+Trocar a assinatura do tipo local e o uso:
+
+```typescript
+      const mudanca = mudancaBruta as {
+        field?: string
+        value?: {
+          id?: string
+          text?: string
+          timestamp?: string | number
+          media?: { id?: string }
+          from?: { id?: string; username?: string }
+        }
+      }
+
+      if (mudanca.field !== 'comments') continue
+
+      const v = mudanca.value
+      if (!v?.id || !v.from?.id || !v.media?.id) continue
+
+      eventos.push({
+        tipo: 'comment',
+        externalId: v.id,
+        commentId: v.id,
+        commentText: v.text ?? '',
+        commentCreatedAt: paraDataIsoValida(v.timestamp),
+        mediaId: v.media.id,
+        fromIgId: v.from.id,
+        fromUsername: v.from.username ?? null,
+      })
+```
+
+- [ ] **Step 9: Testar em `tests/webhook-parse.test.ts`**
+
+Adicionar:
+
+```typescript
+describe('commentCreatedAt — tolerante a epoch numerico, sempre uma data valida', () => {
+  it('converte epoch em segundos para ISO', () => {
+    const eventos = extrairEventos(
+      comentario({ timestamp: 1712131200 }),
+      'dono-1'
+    )
+    expect(eventos[0]).toMatchObject({ tipo: 'comment' })
+    expect(new Date((eventos[0] as { commentCreatedAt: string }).commentCreatedAt).getTime()).toBe(
+      1712131200 * 1000
+    )
+  })
+
+  it('mantem string ISO valida como esta', () => {
+    const eventos = extrairEventos(
+      comentario({ timestamp: '2026-08-04T12:00:00Z' }),
+      'dono-1'
+    )
+    expect((eventos[0] as { commentCreatedAt: string }).commentCreatedAt).toBe(
+      '2026-08-04T12:00:00.000Z'
+    )
+  })
+
+  it('timestamp invalido cai no fallback (agora) em vez de virar Invalid Date', () => {
+    const antes = Date.now()
+    const eventos = extrairEventos(comentario({ timestamp: 'nao-e-uma-data' }), 'dono-1')
+    const commentCreatedAt = (eventos[0] as { commentCreatedAt: string }).commentCreatedAt
+    expect(new Date(commentCreatedAt).getTime()).toBeGreaterThanOrEqual(antes)
+    expect(Number.isNaN(new Date(commentCreatedAt).getTime())).toBe(false)
+  })
+})
+```
+
+Se o arquivo ainda não tiver um helper `comentario(overrides)` para montar o payload de webhook de comentário, criar um pequeno helper local reaproveitando o formato já usado nos outros testes de `extrairEventos` do mesmo arquivo (entry → changes → field 'comments' → value com id/media/from preenchidos, sobrescrevendo `timestamp` com o valor do parâmetro).
+
+Run: `npm test tests/webhook-parse.test.ts`
+Expected: PASS — 3 testes novos
+
+- [ ] **Step 10: `db/schema.sql` — função de existência para o script de verificação não precisar mutar a fila**
+
+Adicionar depois de `reclaim_stale_queue` (antes da trava de drenagem da Task 18, ou depois — ordem não importa):
+
+```sql
+-- Existe só para scripts/verificar-banco.mjs poder confirmar que as
+-- funções da fila existem sem CHAMÁ-LAS de verdade — claim_queue_batch e
+-- reclaim_stale_queue mutam linhas reais da fila, e um script de
+-- verificação não deveria arriscar interferir com uma drenagem em
+-- andamento.
+create or replace function verificar_funcao_existe(p_nome text)
+returns boolean
+language sql
+as $$
+  select exists (select 1 from pg_proc where proname = p_nome);
+$$;
+```
+
+- [ ] **Step 11: `scripts/verificar-banco.mjs` — checagem sem mutação, e limpeza com try/finally**
+
+Substituir os dois blocos:
+
+```javascript
+// As funções de fila precisam existir e ser chamáveis, SEM mutar
+// nenhuma linha real — claim_queue_batch e reclaim_stale_queue mudam
+// estado da fila, e uma verificação não pode arriscar interferir com
+// uma drenagem em andamento.
+for (const nome of ['claim_queue_batch', 'reclaim_stale_queue']) {
+  const { data: existe, error: erro } = await db.rpc('verificar_funcao_existe', { p_nome: nome })
+  if (erro || !existe) {
+    console.error(`FALHA  ${nome}: ${erro?.message ?? 'função não encontrada'}`)
+    falhas++
+  } else {
+    console.log(`ok     ${nome} existe`)
+  }
+}
+
+// Teste de escrita real: é aqui que "permission denied" apareceria se os
+// GRANTs não tivessem sido aplicados.
+let idTeste = null
+try {
+  const { data: escrita, error: escritaErro } = await db
+    .from('automations')
+    .insert({ name: 'teste de escrita' })
+    .select('id')
+    .single()
+
+  if (escritaErro) {
+    console.error(`FALHA  escrita em automations: ${escritaErro.message}`)
+    falhas++
+  } else {
+    console.log('ok     escrita em automations')
+    idTeste = escrita.id
+  }
+} finally {
+  if (idTeste) {
+    const { error: limpezaErro } = await db.from('automations').delete().eq('id', idTeste)
+    if (limpezaErro) {
+      console.error(`FALHA  limpeza do registro de teste: ${limpezaErro.message}`)
+      falhas++
+    } else {
+      console.log('ok     limpeza do registro de teste')
+    }
+  }
+}
+```
+
+- [ ] **Step 12: Confirmar que compila e a suíte inteira passa**
+
+Run: `npx tsc --noEmit && npm test`
+Expected: sem erros; todos os testes passando
+
+- [ ] **Step 13: Commit**
+
+```bash
+git add app/api/oauth/iniciar/route.ts lib/instagram.ts lib/limits.ts lib/env.ts lib/oauth.ts lib/webhook-parse.ts scripts/verificar-banco.mjs db/schema.sql package.json package-lock.json tests/instagram.test.ts tests/limits.test.ts tests/env.test.ts tests/oauth.test.ts tests/webhook-parse.test.ts
+git commit -m "Corrige achados de seguranca e conformidade com a API real do Instagram"
+```
+
+O corpo do commit deve registrar: cookie de state do OAuth com secure condicional ao protocolo (localhost continua testável); token do Instagram passa a viajar no header Authorization: Bearer em vez da query string, conforme a documentação oficial da Meta para /messages — exceto nas trocas de OAuth (trocarPorTokenLongo, renovarToken, trocarCodigoPorTokenCurto), que continuam com o token na query/corpo por serem a própria troca; códigos de erro 4 e 32 da Meta (limite de chamadas do app/da página) agora classificados como temporários, não só o status 429; timeout configurável nas chamadas à Graph API via AbortController; truncamento e validação de título de botão por code point Unicode, não por unidade UTF-16 (emoji não quebra mais); lib/env.ts ganha o guard server-only e valida que APP_URL/SUPABASE_URL são URLs de verdade com protocolo http/https; redirectUriDe fica correto por conta própria contra barra final; timestamp do webhook de comentário aceita epoch numérico além de ISO e sempre valida antes de usar, com fallback para agora se não conseguir; script de verificação do banco não muta mais a fila para confirmar que as funções existem, e limpa o registro de teste com try/finally.
 
 ---
 
